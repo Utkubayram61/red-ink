@@ -573,6 +573,7 @@ details.ctrls[open] summary::before{content:"– "}
         <label class="tg"><input type="checkbox" id="t-slow"> Slow motion on parries</label>
         <label class="tg"><input type="checkbox" id="t-blood"> Blood</label>
         <label class="tg"><input type="checkbox" id="t-voice"> Character voices</label>
+        <label class="tg"><input type="checkbox" id="t-music"> Music</label>
         <div class="tr"><div class="tl"><span>Look</span></div>
           <div class="seg" id="t-style" role="group" aria-label="Look"><button type="button" data-s="ink">Ink</button><button type="button" data-s="color">Color</button><button type="button" data-s="painted">Painted</button></div>
         </div>
@@ -695,7 +696,7 @@ const STATE_TR = { flip:'flip', throw:'shuriken', art:'art', artRecover:'after a
 const VULN = new Set(['parryRecover','stagger','broken','feintRecover','recovery','spinRecover','land','artRecover']);
 
 /* ================= settings ================= */
-const DEFAULTS = { window:160, tol:45, sweep:100, whiff:420, speed:1, sens:1, vol:.7, diff:'normal', indicator:true, slowmo:true, blood:true, pw:'longsword', bw:'random', arena:'random', look:null, foeLook:'auto', voices:true, color:true, style:'painted', gfx:'balanced', dojoDone:[] };
+const DEFAULTS = { window:160, tol:45, sweep:100, whiff:420, speed:1, sens:1, vol:.7, diff:'normal', indicator:true, slowmo:true, blood:true, pw:'longsword', bw:'random', arena:'random', look:null, foeLook:'auto', voices:true, music:true, color:true, style:'painted', gfx:'balanced', dojoDone:[] };
 const S = Object.assign({}, DEFAULTS);
 try { const raw = localStorage.getItem('aci-duellosu-v1'); if (raw) Object.assign(S, JSON.parse(raw)); } catch(e) {}
 if (!WEAPONS[S.pw]) S.pw = 'longsword';
@@ -1793,6 +1794,16 @@ function fgPetals(s, now){
     p.sp.scale.set(p.sc*1.6, p.sc, 1); p.sp.material.rotation = Math.sin(now*.0013*p.sp0 + p.ph)*1.2 + p.ph;
   }
 }
+/* a push of air: everything drifting within r of the point is thrown along (fx,fy,fz) and a little outward; what lies on the
+   ground near it is lifted back into the air. Blades, dashes, landings and stamps all call it. */
+function airPush(x, y, z, r, fx, fy, fz, out){
+  if (!WX.mesh) return; const r2 = r*r;
+  for (const p of WX.parts){ const dx = p.x - x, dz = p.z - z, dy = p.vy > 0 ? p.y - y : Math.min(0, .5 - y), d2 = dx*dx + dy*dy + dz*dz; if (d2 > r2) continue;
+    const d = Math.sqrt(d2) || .01, q = 1 - d/r, o = (out || 0)*q/d;
+    p.kx = clamp((p.kx || 0) + fx*q + dx*o, -7, 7); p.kz = clamp((p.kz || 0) + fz*q + dz*o, -7, 7); p.ky = clamp((p.ky || 0) + fy*q + rand(0, .4)*q, -4, 4.5);
+    if (p.vy <= 0){ p.vy = WX.fall(); p.y = .03; p.ky += 1.2*q; }
+  }
+}
 function updatePetals(s, now){
   fgPetals(s, now);
   if (!WX.mesh) return;
@@ -1801,6 +1812,10 @@ function updatePetals(s, now){
   const cx = camera.position.x, cz = camera.position.z, wob = mode === 'leaf' ? 1.1 : rose ? 1.4 : .5;
   for (let i=0;i<WX.n;i++){
     const p = WX.parts[i];
+    if (p.kx || p.ky || p.kz){
+      p.x += p.kx*s; p.y += p.ky*s; p.z += p.kz*s; p.rx += (Math.abs(p.kx) + Math.abs(p.kz))*s*3; const dk = Math.exp(-s*2.4); p.kx *= dk; p.ky = p.ky*dk - .6*s*(p.ky > 0 ? 1 : 0); p.kz *= dk;
+      if (Math.abs(p.kx) + Math.abs(p.ky) + Math.abs(p.kz) < .06) p.kx = p.ky = p.kz = 0;
+    }
     if (p.vy > 0){
       p.y -= p.vy*s*(mode === 'leaf' || rose ? (.6 + .5*Math.sin(now*.003*p.sp + p.ph)) : 1);
       // rose petals ride the wind in eddies: they lift and tumble instead of simply falling
@@ -1882,6 +1897,7 @@ function buildArena(key){
     b.scale.set(9, 36, 1); b.renderOrder = -4; arenaG.add(b); AR.bolt = b;
   }
   setWeather(cfg.weather);
+  if (FLOORFX[key]) SLV.m.uniforms.uGround.value.setHex(FLOORFX[key].col);
   AR.cfg = cfg; paintArena(); addHalos(); mergeStatic();
   resetCloth(you); resetCloth(foe);
   Sfx.ambient(key);
@@ -2274,6 +2290,70 @@ function updateStreaks(s){
   stGeo.attributes.position.needsUpdate = true; stGeo.attributes.color.needsUpdate = true;
 }
 
+/* ---- slivers: sparks, wind, sand and water drawn as thin quads stretched along their own flight ----
+   One instanced mesh, one draw call. Hot metal leaves the clash white, cools through yellow and orange to a dull red and
+   bounces once or twice on the ground; wind is a pale thread with no weight; sand and water take the colour of the place. */
+const SLV = (() => {
+  const N = 420, g = new THREE.InstancedBufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1,-1,0, 1,-1,0, 1,1,0, -1,1,0]), 3)); g.setIndex([0,1,2, 0,2,3]);
+  const mk = (n, s) => { const a = new THREE.InstancedBufferAttribute(new Float32Array(N*s), s); a.setUsage(THREE.DynamicDrawUsage); g.setAttribute(n, a); return a; };
+  const aP = mk('iPos', 3), aV = mk('iVel', 3), aD = mk('iDat', 4);   // iDat: life left 0..1, width, kind, stretch
+  const m = new THREE.ShaderMaterial({ transparent:true, depthWrite:false, side:THREE.DoubleSide, uniforms:{ uGround:{ value:new THREE.Color(0xE0C8A4) }, uWind:{ value:new THREE.Color(0xFFF6E6) } },
+    vertexShader:`attribute vec3 iPos, iVel; attribute vec4 iDat; varying vec2 vQ; varying float vL, vK;
+      void main(){ vQ = position.xy; vL = iDat.x; vK = iDat.z;
+        vec4 c = modelViewMatrix*vec4(iPos, 1.0); vec3 v = (modelViewMatrix*vec4(iVel, 0.0)).xyz;
+        float sp = length(v.xy); vec2 ax = sp > .001 ? v.xy/sp : vec2(1.0, 0.0);
+        float w = iDat.y*(iDat.z < .5 ? .35 + .65*iDat.x : 1.0), l = w + sp*iDat.w;
+        c.xy += ax*position.x*l + vec2(-ax.y, ax.x)*position.y*w;
+        if (iDat.x <= 0.0) c = vec4(0.0, 0.0, 9.0, 1.0);
+        gl_Position = projectionMatrix*c; }`,
+    fragmentShader:`uniform vec3 uGround, uWind; varying vec2 vQ; varying float vL, vK;
+      void main(){ float r = vK > .5 && vK < 1.5 ? abs(vQ.y) : length(vec2(vQ.x*vQ.x, vQ.y)); if (r > 1.0) discard;
+        vec3 c; float a = 1.0;
+        if (vK < .5){ c = vL > .72 ? mix(vec3(1.0, .9, .5), vec3(1.0, 1.0, .94), (vL - .72)/.28) : vL > .38 ? mix(vec3(1.0, .5, .12), vec3(1.0, .9, .5), (vL - .38)/.34) : mix(vec3(.42, .07, .03), vec3(1.0, .5, .12), vL/.38);
+          c = mix(c, vec3(1.0, 1.0, .92), (1.0 - r)*.45*step(.3, vL)); a = smoothstep(0.0, .1, vL); }
+        else if (vK < 1.5){ c = uWind; a = .5*(1.0 - r)*sin(3.1416*vL)*(1.0 - abs(vQ.x)); }
+        else { c = uGround*(vK > 2.5 ? 1.12 : .82); a = min(1.0, vL*2.2); }
+        gl_FragColor = vec4(c, a); }` });
+  const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; mesh.userData.noEdge = true; mesh.renderOrder = 3; scene.add(mesh);
+  return { N, i:0, live:0, mesh, m, aP, aV, aD, max:new Float32Array(N), left:new Float32Array(N) };
+})();
+function sliver(kind, x, y, z, vx, vy, vz, life, w, st){
+  const i = SLV.i; SLV.i = (i + 1) % SLV.N; SLV.aP.array.set([x, y, z], i*3); SLV.aV.array.set([vx, vy, vz], i*3); SLV.aD.array.set([1, w, kind, st], i*4); SLV.max[i] = SLV.left[i] = life; SLV.live = 1;
+}
+function updateSlivers(s){
+  if (!SLV.live || s <= 0) return; const P = SLV.aP.array, V = SLV.aV.array, D = SLV.aD.array; let n = 0;
+  const floor = ARENA.bounds === 'rect' ? .02 : .025;
+  for (let i=0;i<SLV.N;i++){
+    if (SLV.left[i] <= 0) continue;
+    SLV.left[i] -= s; D[i*4] = Math.max(0, SLV.left[i]/SLV.max[i]); if (SLV.left[i] <= 0) continue; n++;
+    const k = D[i*4 + 2], dr = Math.exp(-s*(k < .5 ? 2.6 : k < 1.5 ? 2 : 1.6));
+    V[i*3] *= dr; V[i*3 + 2] *= dr; if (k > .5 && k < 1.5) V[i*3 + 1] *= dr; else V[i*3 + 1] -= (k < .5 ? 11 : 9)*s;
+    P[i*3] += V[i*3]*s; P[i*3 + 1] += V[i*3 + 1]*s; P[i*3 + 2] += V[i*3 + 2]*s;
+    if (P[i*3 + 1] < floor && V[i*3 + 1] < 0){ P[i*3 + 1] = floor; if (k < .5){ V[i*3 + 1] *= -.38; V[i*3] *= .7; V[i*3 + 2] *= .7; } else if (k > 1.5) SLV.left[i] = Math.min(SLV.left[i], .04); else V[i*3 + 1] = 0; }
+  }
+  SLV.live = n; SLV.aP.needsUpdate = SLV.aV.needsUpdate = SLV.aD.needsUpdate = true;
+}
+/* sparks off steel: most of them fly along the line the attacker's edge was travelling (both ways, like a grinder), the rest scatter */
+function hotSparks(p, n, speed, d){
+  for (let k=0;k<n;k++){
+    const th = Math.random()*TAU, u = rand(-.35, 1), rr = Math.sqrt(1 - u*u), sp = speed*rand(.3, 1); let x = Math.cos(th)*rr, y = u, z = Math.sin(th)*rr;
+    if (d && Math.random() < .68){ const sg = Math.random() < .78 ? 1 : -.7, j = .34; x = d.x*sg + x*j; y = d.y*sg + y*j + .12; z = d.z*sg + z*j; }
+    sliver(0, p.x, p.y, p.z, x*sp, y*sp + 1.2, z*sp, rand(.22, .62)*(Math.random() < .12 ? 1.6 : 1), rand(.011, .021), .028);
+  }
+}
+// threads of air dragged behind a fast body
+function windThreads(f, dx, dz, n, v){
+  for (let k=0;k<n;k++){ const s = rand(-.42, .42); sliver(1, f.pos.x - dx*rand(.1, .6) - dz*s, rand(.35, 1.75), f.pos.z - dz*rand(.1, .6) + dx*s, dx*v*rand(.6, 1), rand(-.1, .2), dz*v*rand(.6, 1), rand(.2, .34), rand(.008, .016), .12); }
+}
+/* what the floor gives up when a foot drives into it: grains of sand in the garden, water off the bridge and the flooded stones */
+const FLOORFX = { sakura:{ k:2, col:0xEBCFA4, dust:0xF3DDBB }, gul:{ k:2, col:0xB79C80, dust:0xDCC8B2 }, kopru:{ k:3, col:0x9FB4D4, dust:0x8C98B8 }, ay:{ k:3, col:0xB08898, dust:0x5E4A5A } };
+const hotLook = () => S.style !== 'ink';
+function spray(x, z, n, px, pz, v){
+  if (!hotLook()) return; const F = FLOORFX[ARENA.key]; if (!F) return;
+  for (let k=0;k<n;k++){ const a = Math.random()*TAU, q = v*rand(.3, 1); sliver(F.k, x + rand(-.12, .12), .04, z + rand(-.12, .12), (px || 0)*q + Math.cos(a)*v*.35, rand(.7, 2.1)*(.5 + v*.18), (pz || 0)*q + Math.sin(a)*v*.35, rand(.25, .5), rand(.008, .017), .02); }
+}
+
 /* sprite textures drawn once */
 function canvasTex(w, h, draw){ const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h); const t = new THREE.CanvasTexture(c); return t; }
 const TEX_FLASH = canvasTex(128, 128, (g, w) => {
@@ -2367,7 +2447,10 @@ function updateFx(dtMs){
 }
 const _tipTmp = new THREE.Vector3(), _wq1 = new THREE.Quaternion(), _wq2 = new THREE.Quaternion(), _wp1 = new THREE.Vector3();
 function glintFx(f, heavy, life){
-  const col = INK;
+  const col = hotLook() ? 0xFFFFFF : INK;
+  if (hotLook()) spriteFx(TEX_STAR, heavy ? 0xE8321E : 0xFFB45A, f.v.tip.getWorldPosition(_tipTmp), life, (o,u) => {   // the coloured glow under the white star: red means a heavy blow is coming
+    f.v.tip.getWorldPosition(o.position); const pop = heavy ? (.6 + .3*Math.sin(u*40))*Math.min(1, u*6) : Math.sin(Math.min(1, u*1.1)*Math.PI), s = (heavy ? 1.75 : 1.15)*pop; o.scale.set(s, s, 1); o.material.rotation = u*2.2; o.material.opacity = .9*pop;
+  });
   spriteFx(TEX_STAR, col, f.v.tip.getWorldPosition(_tipTmp), life, (o,u) => {
     f.v.tip.getWorldPosition(o.position);
     const pop = heavy ? (.55 + .35*Math.sin(u*40)) * Math.min(1, u*6) : Math.sin(Math.min(1, u*1.1)*Math.PI);
@@ -2386,17 +2469,19 @@ function slashFx(pos, angle, color, heavy){
   });
 }
 let impactRed = false;
-function impact(ms, red){ if (!reduceMotion){ if (!(G.impact > 0)) impactRed = !!red; else if (red) impactRed = true; G.impact = Math.max(G.impact || 0, ms); } }
+function impact(ms, red){ if (!reduceMotion && !hotLook()){ if (!(G.impact > 0)) impactRed = !!red; else if (red) impactRed = true; G.impact = Math.max(G.impact || 0, ms); } }
 // the shock ring of a clash, in screen space (visual only)
 const WARP = { t:-1e9, k:0, c:new THREE.Vector2(.5, .5) };
 function clashWarp(pos, k){ if (reduceMotion) return; _v.copy(pos).project(camera); if (_v.z > 1) return; WARP.c.set((_v.x + 1)/2, (_v.y + 1)/2); WARP.t = performance.now(); WARP.k = k; }
 let camKickX = 0, camKickY = 0, camKickZ = 0;
 function dustFx(x, z, n, spread, px, pz, push){
+  if (n > 2) spray(x, z, Math.min(16, n*2), px, pz, 1 + (push || .4)*1.5);
+  if (n > 5) airPush(x, .1, z, 1.2 + n*.12, (px || 0)*2, 1.1, (pz || 0)*2, 2);
   for (let i=0;i<n;i++){
     const p = _v.set(x + rand(-spread, spread), rand(.06,.3), z + rand(-spread, spread));
     const dx = rand(-.6,.6) + (px || 0)*(push || 0)*rand(.6, 1.4), dz = rand(-.6,.6) + (pz || 0)*(push || 0)*rand(.6, 1.4), s0 = rand(.35,.7);
-    spriteFx(TEX_SOFT, WASH, p, rand(420, 700), (o,u) => {
-      const s = s0*(1 + u*1.8); o.scale.set(s,s,1); o.material.opacity = .4*(1-u);
+    spriteFx(TEX_SOFT, hotLook() && FLOORFX[ARENA.key] ? FLOORFX[ARENA.key].dust : WASH, p, rand(420, 700), (o,u) => {
+      const s = s0*(1 + u*1.8); o.scale.set(s,s,1); o.material.opacity = (hotLook() ? .5 : .4)*(1-u);
       o.position.x += dx*.012; o.position.z += dz*.012; o.position.y += .004;
     }, false);
   }
@@ -2418,7 +2503,22 @@ function scuffFx(x, z, dx, dz, len){
   scene.add(m);
   fxList.push({ obj:m, t:0, life:4200, update:(o,u) => { o.material.opacity = .85*(1 - u*u); } });
 }
-function clashFx(pos, perfect, chain){
+function clashFx(pos, perfect, chain, dir){
+  if (hotLook()){
+    // steel on steel: a small white star where the edges bite, sparks thrown along the cut, a breath of smoke. The light it
+    // casts is warm and close, so the two faces are lit by it and the ground keeps its colour
+    const big = (perfect ? 1.15 : .8)*(1 + .05*Math.min(chain || 0, 8)), rot = rand(-.5, .5), ang = dir ? null : rot;
+    _v.copy(pos).project(camera); const sx0 = _v.x, sy0 = _v.y; if (dir){ _v.copy(pos).addScaledVector(dir, .3).project(camera); }
+    const sa = dir ? Math.atan2(_v.y - sy0, (_v.x - sx0)*camera.aspect) : rot;
+    spriteFx(TEX_FLASH, 0xFFF3D6, pos, perfect ? 170 : 120, (o, u) => { const s = lerp(1.25, .5, u)*big; o.scale.set(s, s, 1); o.material.opacity = .95*(1 - u*u); });
+    spriteFx(TEX_STAR, 0xFFFFFF, pos, perfect ? 230 : 150, (o, u) => { const s = lerp(2.3, .7, easeOut(u))*big; o.scale.set(s*1.35, s*.62, 1); o.material.rotation = sa; o.material.opacity = 1 - u*u; });
+    for (let k=0;k<(perfect ? 3 : 2);k++){ const a = rand(0, TAU); spriteFx(TEX_SOFT, 0xE9DCC8, _v.copy(pos), rand(420, 640), (o, u) => { const s = (.25 + easeOut(u)*.75)*big; o.scale.set(s, s, 1); o.material.opacity = .22*(1 - u); o.position.y += .005; o.position.x += Math.cos(a)*.003; o.position.z += Math.sin(a)*.003; }); }
+    if (perfect) spriteFx(TEX_RING, GOLD, pos, 380, (o, u) => { const s = (.3 + easeOut(u)*2.4)*big; o.scale.set(s, s, 1); o.material.opacity = .85*(1 - u); });
+    hotSparks(pos, perfect ? 58 : 30, perfect ? 10.5 : 8, dir);
+    airPush(pos.x, pos.y, pos.z, perfect ? 3.4 : 2, 0, .5, 0, perfect ? 3 : 1.5);
+    flashLight.position.copy(pos); flashLight.color.setHex(0xFFB868); flashLevel = perfect ? .75 : .5;
+    return;
+  }
   const big = (perfect ? 1 : .7) * (1 + .08*Math.min(chain || 0, 8)), rot = rand(0, TAU);
   spriteFx(TEX_FLASH, PAPER_HI, pos, perfect ? 240 : 170, (o,u) => { const s = lerp(3, 1.2, u)*big; o.scale.set(s,s,1); o.material.opacity = 1 - u; });
   spriteFx(TEX_INKBURST, INK, pos, perfect ? 460 : 320, (o,u) => { const s = (.5 + easeOut(u)*2.3)*big; o.scale.set(s,s,1); o.material.rotation = rot; o.material.opacity = u < .45 ? 1 : 1 - (u - .45)/.55; });
@@ -2528,14 +2628,21 @@ function updateBlood(s){
 
 /* ================= sound (synthesised, no files) ================= */
 const Sfx = (function(){
-  let ac = null, out = null, noise = null;
+  let ac = null, out = null, noise = null, musOut = null, musDuck = null;
+  const MUS_LEVEL = .5;
   function init(){
     try {
       if (!ac){
         const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
         ac = new AC();
+        // the blows go through a compressor that glues them; the music has its own way in, so a clash never makes it pump
+        // by accident: it steps back only when it is told to (duck). A limiter at the end keeps the sum clean.
         const comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 5;
-        out = ac.createGain(); out.gain.value = S.vol; out.connect(comp); comp.connect(ac.destination);
+        const lim = ac.createDynamicsCompressor(); lim.threshold.value = -4; lim.knee.value = 3; lim.ratio.value = 20; lim.attack.value = .002; lim.release.value = .12;
+        out = ac.createGain(); out.gain.value = S.vol; out.connect(comp); comp.connect(lim); lim.connect(ac.destination);
+        musOut = ac.createGain(); musOut.gain.value = S.vol*MUS_LEVEL; musDuck = ac.createGain();
+        const mhp = ac.createBiquadFilter(), msh = ac.createBiquadFilter(); mhp.type = 'highpass'; mhp.frequency.value = 46; msh.type = 'lowshelf'; msh.frequency.value = 130; msh.gain.value = -5;   // the drums leave the bottom to the blows
+        musDuck.connect(mhp); mhp.connect(msh); msh.connect(musOut); musOut.connect(lim);
         noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
         const d = noise.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2 - 1;
         setupRender();
@@ -2733,18 +2840,107 @@ const Sfx = (function(){
     thump(d, at, 85, 50, .025, .6); gravel(d, at, 9, .05, .5); lowNoise(d, at, .03, 1200, 300, .25, false);
     normalize(d, .8); fadeTail(d, .03); return buf;
   }
+  // what is underfoot: raked sand crunches, planks knock hollow, a wet flagstone slaps
+  function rStepSand(){
+    const buf = mkBuf(.3), d = buf.getChannelData(0), at = 20, f = svf(), n = Math.floor(.17*SR); let g = 1, gT = 0;
+    thump(d, at, 78, 48, .02, .35);
+    for (let i=0;i<n;i++){ const u = i/n; if (--gT <= 0){ gT = Math.floor(rand(.0015, .006)*SR); g = Math.random() < .3 ? rand(.6, 1) : rand(.05, .35); }
+      f.run(wn(), 3600 - 1500*u, .9); d[at + i] += f.bp*g*Math.sin(Math.PI*Math.pow(u, .55))*.8; }
+    normalize(d, .7); fadeTail(d, .04); return buf;
+  }
+  function rStepWood(){
+    const buf = mkBuf(.4), d = buf.getChannelData(0), at = 20, k = rand(.92, 1.1);
+    for (const [f, a, t] of [[118, 1, .05], [213, .7, .04], [347, .42, .028], [590, .22, .016], [910, .12, .01]]) mode(d, at, f*k*rand(.98, 1.02), a, t);
+    burst(d, at, .012, 1500, 1.1, .35, .004);
+    burst(d, at + Math.floor(.02*SR), .07, u => 3800 - 1800*u, .9, .16, .03, .4);      // the wet on the planks
+    normalize(d, .8); fadeTail(d, .05); return buf;
+  }
+  function rStepWet(){
+    const buf = mkBuf(.4), d = buf.getChannelData(0), at = 20;
+    thump(d, at, 90, 52, .022, .45); gravel(d, at, 4, .03, .3);
+    burst(d, at + 60, .11, u => 1900 - 1100*u, 1.1, .8, .035, .5);
+    for (let k=0;k<4;k++){ const t0 = at + Math.floor(rand(.03, .17)*SR), f0 = rand(700, 1700), n = Math.floor(rand(.012, .03)*SR); let ph = 0;
+      for (let i=0;i<n && t0 + i < d.length;i++){ const u = i/n; ph += TAU*f0*(1 + .7*u)/SR; d[t0 + i] += Math.sin(ph)*Math.sin(Math.PI*u)*rand(.10, .14); } }
+    normalize(d, .75); fadeTail(d, .05); return buf;
+  }
+  // cloth snapping through the air: soft noise broken into a few folds
+  function rCloth(){
+    const dur = rand(.24, .34), buf = mkBuf(dur + .05), d = buf.getChannelData(0), f = svf(), n = Math.floor(dur*SR), folds = [rand(.12, .3), rand(.35, .6), rand(.62, .85)];
+    for (let i=0;i<n;i++){ const u = i/n; let e = .25*Math.sin(Math.PI*u); for (const q of folds) e += Math.exp(-Math.pow((u - q)/.05, 2))*.6;
+      f.run(wn(), 900 + 1500*e, .8); d[i] = f.bp*e; }
+    normalize(d, .7); fadeTail(d, .04); return buf;
+  }
+  // the shaft of a spear: ash wood taking a blow
+  function rWood(){
+    const buf = mkBuf(.5), d = buf.getChannelData(0), at = 20, k = rand(.94, 1.08);
+    for (const [f, a, t] of [[372, 1, .07], [845, .8, .05], [1510, .5, .03], [2460, .3, .018], [3700, .16, .01]]) mode(d, at, f*k*rand(.985, 1.015), a, t);
+    burst(d, at, .008, 2600, .6, .5, .002); thump(d, at, 130, 75, .035, .4);
+    normalize(d, .85); fadeTail(d, .05); return buf;
+  }
+  // links running over each other
+  function rRattle(){
+    const dur = rand(.3, .42), buf = mkBuf(dur + .2), d = buf.getChannelData(0), N = Math.floor(rand(13, 19));
+    for (let k=0;k<N;k++){ const u = k/N, t0 = 20 + Math.floor((u*dur + rand(-.008, .008) + .008)*SR), a = Math.sin(Math.PI*(u*.8 + .15))*rand(.4, 1);
+      for (let j=0;j<4;j++) mode(d, t0, rand(2600, 8800), a*rand(.12, .4), rand(.006, .03)); burst(d, t0, .003, 5200, .6, a*.35, .001); }
+    normalize(d, .75); fadeTail(d, .06); return buf;
+  }
+  // the weight under a great blow, felt more than heard
+  function rPunch(){
+    const buf = mkBuf(.6), d = buf.getChannelData(0), at = 10;
+    thump(d, at, 128, 41, .13, 1); thump(d, at, 210, 90, .03, .5); lowNoise(d, at, .035, 700, 160, .35, false);
+    normalize(d, .92); fadeTail(d, .08); return buf;
+  }
+  /* ---------- the instruments of the score ----------
+     Drums are modal skins with a stick on them; the koto and the biwa are plucked strings (Karplus and Strong, with a
+     fractional delay so they are in tune, and the pluck point carved out of the noise). */
+  function rTaiko(f0, tau, o){
+    const buf = mkBuf(tau*5 + .1), d = buf.getChannelData(0), at = 10;
+    [[1, 1, 1], [1.594, .55, .62], [2.136, .34, .45], [2.296, .26, .4], [2.653, .2, .32], [3.16, .12, .22]].forEach(([r, a, t]) => mode(d, at, f0*r*rand(.995, 1.005), a, tau*t));
+    thump(d, at, f0*1.9, f0, tau*.35, .8);                                  // the skin starts tight and lets go
+    lowNoise(d, at, .02, 2200, 500, o.stick || .5, false); burst(d, at, .006, 1800, .7, (o.stick || .5)*.7, .0018);
+    for (let i=0;i<d.length;i++) d[i] = Math.tanh(d[i]*(o.drive || 1));
+    normalize(d, .95); fadeTail(d, .15); return buf;
+  }
+  function rRim(){ const buf = mkBuf(.16), d = buf.getChannelData(0), at = 10; for (const [f, a, t] of [[980, 1, .014], [1720, .8, .01], [2650, .5, .007], [430, .35, .02]]) mode(d, at, f*rand(.97, 1.03), a, t); burst(d, at, .005, 3200, .7, .5, .0015); normalize(d, .8); fadeTail(d, .02); return buf; }
+  function rShime(){ const buf = mkBuf(.3), d = buf.getChannelData(0), at = 10; for (const [f, a, t] of [[318, 1, .05], [507, .6, .035], [679, .4, .025], [1010, .2, .014]]) mode(d, at, f*rand(.985, 1.015), a, t); burst(d, at, .02, 2800, .9, .5, .006); normalize(d, .85); fadeTail(d, .04); return buf; }
+  function rPluck(f, sec, o){
+    const buf = mkBuf(sec), d = buf.getChannelData(0), per = SR/f - .5, N = Math.floor(per), fr = per - N, L = new Float32Array(N + 1);
+    let lp = 0; for (let i=0;i<=N;i++){ lp += (wn() - lp)*o.bright; L[i] = lp; }
+    const pk = Math.max(1, Math.round(N*o.at)), L2 = L.slice(); for (let i=0;i<=N;i++) L[i] = L2[i] - .9*L2[(i + N + 1 - pk) % (N + 1)];   // the string cannot ring at the point where it is plucked
+    let m = 0; for (const x of L) m += x; m /= N + 1; for (let i=0;i<=N;i++) L[i] -= m;
+    const line = new Float32Array(d.length + N + 2); line.set(L);
+    const loss = Math.pow(10, -3/(f*o.decay));
+    for (let i=0;i<d.length;i++){ const a = line[i], b = line[i + 1], x = a + (b - a)*(1 - fr), nx = i ? line[i - 1] + (a - line[i - 1])*(1 - fr) : x;
+      d[i] = a; if (i + N + 1 < line.length) line[i + N + 1] = ((1 - o.damp)*x + o.damp*nx)*loss; }
+    if (o.click){ burst(d, 0, .008, 2300, .8, o.click, .002); thump(d, 0, 190, 120, .02, o.click*.7); }
+    if (o.buzz) for (let i=0;i<d.length;i++) d[i] = Math.tanh(d[i]*o.buzz);
+    normalize(d, .9); fadeTail(d, .25); for (let i=0;i<30;i++) d[i] *= i/30; return buf;
+  }
   // a stone courtyard: a few hard early reflections off the pillars, then a short tail that darkens as it dies
-  function makeReverb(){
-    const len = 1.7, ir = ac.createBuffer(2, Math.ceil(len*SR), SR);
+  // every arena has its own air. len, tau: the tail; pre: the gap before it; dark: how fast the top dies; refl: the hard early echoes
+  const ROOM = {
+    sakura:{ len:1.5, tau:.34, pre:.014, dark:.3,  refl:.8, g:.7 },          // a walled garden: close plaster, soft trees
+    gul:   { len:1.8, tau:.44, pre:.018, dark:.34, refl:1, g:.85 },
+    kopru: { len:2.4, tau:.62, pre:.034, dark:.2,  refl:.45, g:.75 },        // a gorge: far walls, dark and wide
+    ay:    { len:3.2, tau:.98, pre:.026, dark:.55, refl:.6, g:1 },           // open water: everything carries
+  };
+  let revKey = '';
+  function roomIR(R){
+    const ir = ac.createBuffer(2, Math.ceil(R.len*SR), SR);
     for (let ch=0;ch<2;ch++){
       const d = ir.getChannelData(ch); let lp = 0;
-      for (let i=0;i<d.length;i++){ const t = i/SR, k = .15 + .8*Math.exp(-t/.35); lp += (wn() - lp)*k; d[i] = lp*Math.exp(-t/.42)*Math.min(1, t/.012)*.5; }
-      [[.011, .5], [.019, .35], [.027, .3], [.041, .22], [.063, .15]].forEach(([t, a], j) => { if ((j + ch) % 2 === 0) d[Math.floor(t*SR*(ch ? 1.07 : 1))] += a; });
+      for (let i=0;i<d.length;i++){ const t = i/SR, k = .15 + .8*Math.exp(-t/R.dark); lp += (wn() - lp)*k; d[i] = lp*Math.exp(-t/R.tau)*clamp((t - R.pre*.5)/R.pre, 0, 1)*.5*Math.min(1, (d.length - i)/2000); }
+      [[.011, .5], [.019, .35], [.027, .3], [.041, .22], [.063, .15]].forEach(([t, a], j) => { if ((j + ch) % 2 === 0) d[Math.floor(t*(R.pre/.012)*.7*SR*(ch ? 1.07 : 1))] += a*R.refl; });
     }
-    const conv = ac.createConvolver(); conv.buffer = ir;
-    const g = ac.createGain(); g.gain.value = .9; conv.connect(g); g.connect(out);
+    return ir;
+  }
+  let revG = null;
+  function makeReverb(){
+    const R = ROOM.gul, conv = ac.createConvolver(); conv.normalize = true; conv.buffer = roomIR(R); revKey = 'gul';
+    revG = ac.createGain(); revG.gain.value = R.g; conv.connect(revG); revG.connect(out);
     revIn = conv;
   }
+  function setRoom(key){ const R = ROOM[key]; if (!R || !revIn || revKey === key) return; revKey = key; try { revIn.buffer = roomIR(R); revG.gain.value = R.g; } catch(e) {} }
   function setupRender(){ try { makeReverb(); } catch(e) { revIn = null; } }
   /* ---------- voices: shouts, grunts, cries, breath ----------
      A small formant synthesiser. The source is a glottal pulse (the derivative of a raised-sine flow, so its spectrum
@@ -2838,6 +3034,10 @@ const Sfx = (function(){
     J('clang', 5, () => rClang('n')); J('swing', 4, () => rSwing(false)); J('hit', 3, () => rHit(false)); J('flesh', 3, rFlesh);
     J('clangP', 2, () => rClang('p')); J('clangH', 3, () => rClang('h')); J('swingH', 3, () => rSwing(true)); J('hitH', 3, () => rHit(true));
     J('step', 4, rStep); J('thud', 3, rThud); J('clink', 3, rClink); J('stab', 2, rStab); J('draw', 2, rDraw); J('grind', 1, rGrind);
+    J('stepSand', 4, rStepSand); J('stepWood', 4, rStepWood); J('stepWet', 4, rStepWet); J('cloth', 4, rCloth); J('wood', 3, rWood); J('rattle', 3, rRattle); J('punch', 2, rPunch);
+    J('taikoL', 3, () => rTaiko(61, .24, { stick:.45, drive:1.5 })); J('taikoM', 3, () => rTaiko(104, .15, { stick:.6, drive:1.3 })); J('rim', 3, rRim); J('shime', 3, rShime);
+    J('kotoL', 1, () => rPluck(110, 3, { bright:.5, at:.13, decay:3.2, damp:.42 })); J('kotoM', 1, () => rPluck(220, 2.8, { bright:.62, at:.12, decay:2.8, damp:.36 })); J('kotoH', 1, () => rPluck(440, 2.2, { bright:.75, at:.11, decay:2.2, damp:.28 }));
+    J('biwa', 2, () => rPluck(98, 1.5, { bright:.8, at:.07, decay:1.3, damp:.32, click:.5, buzz:1.8 }));
     for (const who of ['A', 'B']) for (const k in VOICE_KINDS) J('v' + who + '_' + k, VOICE_KINDS[k], () => rVoice(k, who));
     const pump = () => {
       const t0 = performance.now();
@@ -2914,11 +3114,11 @@ const Sfx = (function(){
     avlu:  { wind:0, howl:0, rustle:.012, drone:[55, .018], crick:.01, bell:[26, 40, .5], chime:0 },
     otlak: { wind:0, howl:0, rustle:.05, drone:[49, .018], crick:.016, bell:0, chime:0 },
     kar:   { wind:0, howl:0, rustle:0, drone:[41.2, .026], crick:0, bell:[18, 28, .9], chime:0 },
-    kopru: { wind:0, howl:0, rustle:0, rain:.13, river:.08, drone:[43.65, .022], crick:0, bell:0, chime:0 },
+    kopru: { wind:0, howl:0, rustle:0, rain:.13, river:.08, drone:[43.65, .022], crick:0, bell:0, chime:0, creak:1 },
     bambu: { wind:0, howl:0, rustle:.03, drone:[58.27, .016], crick:.03, bell:0, chime:0, knock:1 },
-    gul:   { wind:0, howl:0, rustle:.06, drone:[46.25, .02], crick:.012, bell:0, chime:1 },
-    sakura:{ wind:0, howl:0, rustle:.05, drone:[49, .018], crick:.016, bell:[22, 34, .45], chime:1 },
-    ay:    { wind:0, howl:0, rustle:0, river:.025, drone:[41.2, .03], crick:.024, bell:[16, 26, 1], chime:0 },
+    gul:   { wind:0, howl:0, rustle:.06, drone:[46.25, .02], crick:.012, bell:0, chime:1, birds:'field' },
+    sakura:{ wind:0, howl:0, rustle:.05, drone:[49, .018], crick:.016, bell:[22, 34, .45], chime:1, birds:'garden', trickle:.012, shishi:[17, 30] },
+    ay:    { wind:0, howl:0, rustle:0, river:.025, lap:.05, drip:1, drone:[41.2, .03], crick:.024, bell:[16, 26, 1], chime:0 },
   };
   const AMB = { want:null, key:null, bus:null, L:{}, stop:[], tick:0, nextBell:0, nextChime:0, nextKnock:0 };
   let noiseLong = null, brownLong = null, crickBuf = null;
@@ -2949,7 +3149,7 @@ const Sfx = (function(){
   }
   function ambStart(key){
     ambStop(); const P = AMBP[key]; if (!P || !ac) return;
-    loopBufs(); AMB.key = key;
+    loopBufs(); AMB.key = key; setRoom(key);
     const t = ac.currentTime, bus = ac.createGain(); bus.gain.setValueAtTime(.0001, t); bus.gain.linearRampToValueAtTime(1, t + 2.5); bus.connect(out); AMB.bus = bus;
     const L = AMB.L;
     // wind: a broad low roar and, above it, the whistle of air round edges
@@ -2961,6 +3161,8 @@ const Sfx = (function(){
     if (P.rain){ const h = filt('highpass', 900, .5), l = filt('lowpass', 7500, .5), g = gainN(P.rain); chain(src(noiseLong), h, l, g, bus);
       const l2 = filt('lowpass', 1400, .5), g2 = gainN(P.rain*.9); chain(src(brownLong), l2, g2, bus); L.rain = { g, v:P.rain }; }
     if (P.river){ const l = filt('lowpass', 520, .8), g = gainN(P.river); chain(src(brownLong), l, g, bus); }
+    if (P.trickle){ const f = filt('bandpass', 2100, 1.6), f2 = filt('bandpass', 3700, 3), g = gainN(P.trickle), g2 = gainN(P.trickle*.7); chain(src(noiseLong), f, g, bus); chain(src(noiseLong), f2, g2, bus); L.trickle = { g:g2, f:f2, v:P.trickle }; }
+    if (P.lap){ const f = filt('lowpass', 700, .8), g = gainN(P.lap*.3); chain(src(brownLong), f, g, bus); L.lap = { f, g, v:P.lap }; }
     if (P.crick){ const g = gainN(P.crick), h = filt('highpass', 2500, .7); chain(src(crickBuf), h, g, bus); if (revIn){ const s = gainN(.4); g.connect(s); s.connect(revIn); } }
     if (P.drone){ const [hz, v] = P.drone, l = filt('lowpass', 260, .8), g = gainN(v);
       for (const [m, typ, dt] of [[1, 'triangle', 0], [1.5, 'sine', .7], [2, 'sine', -.5]]){ const o = ac.createOscillator(); o.type = typ; o.frequency.value = hz*m; o.detune.value = dt*4; const og = gainN(m === 1 ? 1 : .35); o.connect(og); og.connect(l); o.start(t); AMB.stop.push(o); }
@@ -2968,6 +3170,7 @@ const Sfx = (function(){
       chain(l, g, bus); }
     if (key === 'kopru' && !thunderBufs) setTimeout(() => { if (!thunderBufs) thunderRender(); }, 60);
     AMB.nextBell = t + (P.bell ? rand(5, 9) : 1e9); AMB.nextChime = t + 2; AMB.nextKnock = t + 3;
+    AMB.nextBird = t + rand(3, 6); AMB.nextShishi = t + rand(6, 11); AMB.nextDrip = t + 3; AMB.nextCreak = t + 4;
   }
   // a temple bell far off: inharmonic partials, a long hum, mostly reverb
   function bell(vol){
@@ -2986,6 +3189,32 @@ const Sfx = (function(){
     const t = ac.currentTime, d = gainN(vol*.1); d.connect(AMB.bus || out); if (revIn){ const s = gainN(.6); d.connect(s); s.connect(revIn); }
     const n = 1 + Math.floor(rand(0, 3)), f0 = rand(340, 560);
     for (let i=0;i<n;i++){ const at = t + i*rand(.09, .2), f = f0*rand(.96, 1.04); tone(f, at, 1, .12, 'sine', f*.92, .001, d); tone(f*2.3, at, .35, .05, 'sine', null, .001, d); }
+  }
+  // a bird in the trees: the garden has a bush warbler (one long note, then the turn), the field a few quick chirps
+  function bird(kind){
+    const t = ac.currentTime + .05, pan = rand(-.7, .7), g = gainN(rand(.5, 1)*(kind === 'garden' ? .022 : .016)), p = dest(pan); g.connect(p); if (revIn){ const s = gainN(1.6); g.connect(s); s.connect(revIn); }
+    const note = (at, dur, fs, a) => { const o = ac.createOscillator(), e = ac.createGain(); o.frequency.setValueAtTime(fs[0], at); for (let i=1;i<fs.length;i++) o.frequency.linearRampToValueAtTime(fs[i], at + dur*i/(fs.length - 1));
+      e.gain.setValueAtTime(.0001, at); e.gain.linearRampToValueAtTime(a, at + Math.min(.05, dur*.3)); e.gain.setValueAtTime(a, at + dur*.7); e.gain.linearRampToValueAtTime(.0001, at + dur); o.connect(e); e.connect(g); o.start(at); o.stop(at + dur + .02); };
+    if (kind === 'garden'){ const f = rand(1500, 1750); note(t, rand(.8, 1.15), [f, f*1.01, f*1.015], .8); const t2 = t + rand(1.02, 1.2); note(t2, .1, [f*1.5, f*2.05], 1); note(t2 + .12, .09, [f*2.2, f*1.7], 1); note(t2 + .23, .2, [f*1.35, f*1.9, f*1.5], .8); }
+    else { const n = 2 + Math.floor(rand(0, 4)), f = rand(2800, 3700); for (let i=0;i<n;i++) note(t + i*rand(.12, .19), .07, [f*rand(.9, 1.1), f*rand(1.15, 1.35), f], 1); }
+  }
+  // the deer scarer: a bamboo pipe fills, tips, empties and falls back on its stone
+  function shishi(){
+    const t = ac.currentTime + .02, g = gainN(.17); g.connect(AMB.bus || out); if (revIn){ const s = gainN(1.1); g.connect(s); s.connect(revIn); }
+    nz(t, .16, .5, 'bandpass', 1500, 700, 1.2, .12, g);
+    for (const [r, a, d] of [[1, 1, .16], [2.62, .5, .07], [4.3, .22, .035]]) tone(415*r, t + .62, a, d, 'sine', 415*r*.97, .001, g);
+    nz(t + .62, .5, .02, 'bandpass', 1800, 900, .9, .001, g);
+  }
+  function drip(){
+    const t = ac.currentTime + .02, g = gainN(rand(.02, .045)), f = rand(900, 1500); g.connect(dest(rand(-.7, .7))); if (revIn){ const s = gainN(1.8); g.connect(s); s.connect(revIn); }
+    tone(f, t, 1, .07, 'sine', f*1.7, .002, g); if (Math.random() < .5) tone(f*1.25, t + rand(.09, .16), .6, .05, 'sine', f*2, .002, g);
+  }
+  // the old bridge complaining under the wind: slow stick and slip through the wood
+  function creak(vol){
+    const t = ac.currentTime + .02, dur = rand(.5, 1), o = ac.createOscillator(), g = gainN(.0001), a = filt('bandpass', rand(420, 560), 7), b = filt('bandpass', rand(950, 1250), 6), m = gainN(vol*.5);
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(rand(30, 42), t); o.frequency.linearRampToValueAtTime(rand(60, 85), t + dur*.6); o.frequency.linearRampToValueAtTime(rand(28, 40), t + dur);
+    g.gain.setValueAtTime(.0001, t); g.gain.linearRampToValueAtTime(1, t + dur*.4); g.gain.linearRampToValueAtTime(.0001, t + dur);
+    o.connect(a); o.connect(b); a.connect(g); b.connect(g); g.connect(m); m.connect(AMB.bus || out); if (revIn){ const s = gainN(.6); m.connect(s); s.connect(revIn); } o.start(t); o.stop(t + dur + .05);
   }
   let thunderBufs = null;
   function thunderRender(){
@@ -3045,6 +3274,7 @@ const Sfx = (function(){
   function ambTick(gust, flash, rdt){
     if (!AMB.bus || !ac) return;
     AMB.tick += rdt || 16; if (AMB.tick < 90) return; AMB.tick = 0;
+    musTick();
     const t = ac.currentTime, L = AMB.L, P = AMBP[AMB.key], k = .12, gz = Math.min(2, gust);
     // duck the world a little under pause and during the killing blow
     AMB.bus.gain.setTargetAtTime(G.paused ? .35 : G.phase === 'finisher' ? .55 : 1, t, .4);
@@ -3057,33 +3287,151 @@ const Sfx = (function(){
     if (P.bell && t > AMB.nextBell){ bell(P.bell[2]); AMB.nextBell = t + rand(P.bell[0], P.bell[1]); }
     if (P.chime && gust > .35 && t > AMB.nextChime){ chime(Math.min(1.2, .4 + gust*.6)); AMB.nextChime = t + rand(.25, 1.6)/(.4 + gust); }
     if (P.knock && gust > .45 && t > AMB.nextKnock){ knock(.6 + gust*.4); AMB.nextKnock = t + rand(.6, 2.4); }
+    if (L.trickle){ L.trickle.g.gain.setTargetAtTime(L.trickle.v*(.35 + .6*Math.random()), t, .15); L.trickle.f.frequency.setTargetAtTime(rand(3000, 4600), t, .2); }
+    if (L.lap){ const q = .5 + .5*Math.sin(t*.9)*Math.sin(t*.37 + 1); L.lap.g.gain.setTargetAtTime(L.lap.v*(.2 + q*q), t, .3); L.lap.f.frequency.setTargetAtTime(420 + 700*q, t, .3); }
+    // the small life of the place keeps quiet while the blades are out
+    const calm = G.phase !== 'fight' || T - Math.max(G.lastClashT, you.lastHitT, foe.lastHitT) > 5000;
+    if (P.birds && t > AMB.nextBird){ if (calm) bird(P.birds); AMB.nextBird = t + rand(6, 15); }
+    if (P.shishi && t > AMB.nextShishi){ shishi(); AMB.nextShishi = t + rand(P.shishi[0], P.shishi[1]); }
+    if (P.drip && t > AMB.nextDrip){ drip(); AMB.nextDrip = t + rand(1.2, 5); }
+    if (P.creak && gust > .5 && t > AMB.nextCreak){ creak(.05 + .05*gust); AMB.nextCreak = t + rand(2.5, 6); }
   }
   function ambient(key){ AMB.want = key; if (ac && out && AMB.key !== key) ambStart(key); }
+  /* ---------- the score ----------
+     Written as it goes, from drums, koto, biwa and a low string. Each arena has a scale built on the note its air
+     already hums, a tempo and two short tunes. How much of it plays follows the duel: apart and waiting it is a few
+     plucked notes over a slow drum; blades meeting bring in the patterns; a duel close to its end gets the whole band.
+     It falls silent for the killing blow. Bars are never cut: a change of mood arrives on the next bar line. */
+  const SCORE = {
+    //            root note, scale (semitones), tempo, tunes: [sixteenth step, scale degree, loudness]
+    sakura:{ hz:98,   sc:[0, 1, 5, 7, 8],  bpm:96,  A:[[0, 5, 1], [6, 7, .7], [8, 8, .9], [14, 7, .6], [16, 6, .9], [22, 5, .6], [24, 3, .9]], B:[[0, 8, 1], [4, 9, .7], [8, 10, 1], [14, 9, .6], [16, 8, .9], [20, 7, .7], [24, 6, .8], [28, 5, .8]] },
+    gul:   { hz:92.5, sc:[0, 2, 3, 7, 8],  bpm:104, A:[[0, 7, 1], [4, 6, .7], [8, 5, .9], [16, 7, .9], [20, 8, .7], [22, 9, .7], [24, 8, .9]], B:[[0, 10, 1], [6, 9, .7], [8, 8, .8], [12, 7, .8], [16, 6, .9], [24, 5, .9], [28, 3, .6]] },
+    kopru: { hz:87.3, sc:[0, 1, 5, 7, 10], bpm:116, A:[[0, 5, 1], [3, 5, .6], [6, 6, .9], [12, 5, .6], [16, 8, 1], [19, 7, .7], [22, 6, .8], [28, 5, .6]], B:[[0, 9, 1], [3, 8, .7], [6, 7, .8], [8, 8, .9], [16, 6, 1], [19, 6, .6], [22, 5, .8], [24, 4, .8]] },
+    ay:    { hz:82.4, sc:[0, 1, 5, 6, 10], bpm:88,  A:[[0, 5, 1], [10, 6, .7], [16, 8, .9], [26, 6, .6]], B:[[0, 10, .9], [6, 8, .7], [12, 7, .8], [16, 6, .9], [28, 5, .7]] },
+  };
+  const DR = {   // sixteen steps: x full, o soft, . rest. One line per instrument, by mood
+    1:{ L:'x.........o.....', M:'................', R:'................', S:'................' },
+    2:{ L:'x.....x...x.....', M:'....o.......o.o.', R:'..o.....o.....o.', S:'................' },
+    3:{ L:'x..x..x...x..x..', M:'....x..o....x.oo', R:'..o...o.o...o...', S:'x.ooxoo.x.ooxooo' },
+  };
+  const MUS = { bus:null, rev:null, pad:null, key:'', t:0, step:0, bar:0, I:0, lvl:0, next:0, beat:0, was:'' };
+  function musNote(bank, t, rate, vol, send, pan){
+    const b = banks[bank]; if (!b || !b.length || !MUS.bus) return;
+    const s = ac.createBufferSource(); s.buffer = toAB(b[Math.floor(Math.random()*b.length)]); s.playbackRate.value = rate;
+    const g = gainN(vol); s.connect(g); let o = g; if (pan && ac.createStereoPanner){ o = ac.createStereoPanner(); o.pan.value = pan; g.connect(o); } o.connect(MUS.bus);
+    if (send && MUS.rev){ const r = gainN(send); g.connect(r); r.connect(MUS.rev); }
+    s.start(Math.max(t, ac.currentTime));
+  }
+  const degHz = (M, d) => M.hz*Math.pow(2, Math.floor(d/5) + M.sc[((d % 5) + 5) % 5]/12);
+  function koto(t, hz, vol, pan){ const [b, f] = hz < 160 ? ['kotoL', 110] : hz < 330 ? ['kotoM', 220] : ['kotoH', 440]; musNote(b, t, hz/f, vol, .5, pan); }
+  function musStart(key){
+    if (!MUS.bus){ MUS.bus = gainN(1); MUS.bus.connect(musDuck); MUS.rev = ac.createConvolver(); MUS.rev.buffer = roomIR({ len:2.6, tau:.7, pre:.02, dark:.4, refl:.3 }); const g = gainN(.5); MUS.rev.connect(g); g.connect(musDuck); }
+    if (MUS.pad){ const P0 = MUS.pad, t = ac.currentTime; P0.g.gain.setTargetAtTime(.0001, t, .5); for (const o of P0.os) try { o.stop(t + 3); } catch(e) {} }
+    // the low string: three saws a hair apart, closed down by a filter that opens with the danger
+    const M = SCORE[key], f = filt('lowpass', 180, 1.1), g = gainN(.0001), os = [], t = ac.currentTime;
+    for (const [m, dt, a] of [[1, -5, .5], [1, 6, .5], [1.4983, 2, .3], [.5, 0, .5]]){ const o = ac.createOscillator(), og = gainN(a); o.type = 'sawtooth'; o.frequency.value = M.hz*.5*m; o.detune.value = dt; o.connect(og); og.connect(f); o.start(t); os.push(o); }
+    f.connect(g); g.connect(MUS.bus); MUS.pad = { os, f, g };
+    MUS.key = key; MUS.step = 0; MUS.bar = 0; MUS.t = t + .4;
+  }
+  function musTick(){
+    if (!ac || !musOut || !banks.kotoM || !banks.taikoL || !banks.kotoH || !SCORE[AMB.key]) return;
+    const t = ac.currentTime, on = S.music !== false && S.vol > 0;
+    if (MUS.key !== AMB.key) musStart(AMB.key);
+    const ph = G.phase, fightOn = ph === 'fight' && !G.paused;
+    // how hot is it: who is hurt, how lately steel or flesh was struck, how close they stand
+    let want = 0;
+    if (ph === 'fight'){
+      const low = Math.min(you.hp, foe.hp)/MAX_HP, last = T - Math.max(G.lastClashT, you.lastHitT, foe.lastHitT);
+      want = .3 + (dist(you, foe) < 3.4 ? .12 : 0) + (last < 3200 ? .3 : last < 6000 ? .12 : 0) + (low < .25 ? .32 : low < .5 ? .14 : 0) + (G.round >= 3 ? .08 : 0);
+      if (DOJO.on) want = Math.min(want, .28);
+    }
+    MUS.I += (Math.min(1, want) - MUS.I)*(want > MUS.I ? .07 : .022);
+    // pauses and the killing blow: the room goes quiet
+    const vol = !on ? .0001 : ph === 'finisher' ? .0001 : ph === 'roundEnd' ? .5 : G.paused ? .3 : ph === 'menu' || ph === 'result' ? .55 : ph === 'intro' ? .35 : 1;
+    MUS.bus.gain.setTargetAtTime(vol, t, ph === 'finisher' ? .05 : .5);
+    const pv = fightOn ? .012 + .06*MUS.I*MUS.I : .004;
+    MUS.pad.g.gain.setTargetAtTime(on ? pv : .0001, t, .6); MUS.pad.f.frequency.setTargetAtTime(130 + 620*MUS.I*MUS.I, t, .6);
+    // the winner's cadence: the tune comes to rest once the body is down
+    if (ph !== MUS.was){ const was = MUS.was; MUS.was = ph; if (ph === 'roundEnd' && on){ const M = SCORE[MUS.key], t0 = t + .9; [[0, 8], [.22, 7], [.44, 6], [.8, 5], [.8, 0]].forEach(([dt, d]) => koto(t0 + dt, degHz(M, d), .5, 0)); musNote('taikoL', t0 + .8, 1, .5, .4); } if (ph === 'fight' && was === 'intro'){ MUS.t = t + .05; MUS.step = 0; MUS.bar = 0; MUS.I = .3; } }
+    if (!on || ph === 'finisher' || ph === 'roundEnd'){ MUS.t = Math.max(MUS.t, t + .15); }
+    else { const M = SCORE[MUS.key], six = 60/M.bpm/4;
+      if (MUS.t < t - .05){ const k = Math.ceil((t - MUS.t)/six); MUS.t += k*six; MUS.step = (MUS.step + k) % 32; }   // the tab slept
+      while (MUS.t < t + .3){ musStep(M, MUS.t + (MUS.step % 2 ? six*.06 : 0)); MUS.t += six; if (++MUS.step >= 32){ MUS.step = 0; } } }
+    // a hurt player hears their own heart
+    if (fightOn && you.hp > 0 && you.hp < MAX_HP*.25 && t > MUS.beat && out && S.vol > 0){ MUS.beat = t + .78; for (const [dt, a] of [[0, .3], [.2, .2]]) tone(54, t + dt, a, .13, 'sine', 36, .008, out); }
+  }
+  function musStep(M, t){
+    const st = MUS.step, s16 = st % 16, calm = G.phase !== 'fight';
+    if (s16 === 0){ MUS.bar++; MUS.lvl = calm ? 0 : MUS.I < .2 ? 0 : MUS.I < .5 ? 1 : MUS.I < .74 ? 2 : 3; }
+    const lv = MUS.lvl, D = DR[lv], jit = () => rand(-.004, .006);
+    if (D){
+      const fill = MUS.bar % 8 === 0 && s16 >= 12 && lv >= 2;
+      const hit = (line, bank, v, r, pan) => { const c = fill ? (bank === 'taikoM' ? 'x' : '.') : D[line][s16]; if (c !== '.') musNote(bank, t + jit(), r*rand(.985, 1.015), v*(c === 'x' ? 1 : .5)*rand(.88, 1), .25, pan); };
+      hit('L', 'taikoL', .42, 1, 0); hit('M', 'taikoM', .3, 1, .25); hit('R', 'rim', .16, 1, -.35); hit('S', 'shime', .15, 1, .4);
+      if (lv >= 2 && s16 === 0 && MUS.bar % 4 === 1) musNote('taikoL', t, .72, .55, .5);
+    }
+    // the biwa keeps the ground moving under a hot exchange
+    if (lv >= 2){ const pat = [0, , 0, 1, 0, , 3, , 0, , 0, 4, 3, , 1, ,][s16]; if (pat !== undefined) musNote('biwa', t + jit(), degHz(M, pat)/98*(lv === 3 && s16 === 6 ? 2 : 1), (lv === 3 ? .34 : .26)*(s16 % 4 ? .75 : 1), .15, -.2); }
+    // the tune: A A B A over eight bars; in the quiet moods only some of it is played
+    const ph = Math.floor((MUS.bar - 1)/2) % 4, tune = ph === 2 ? M.B : M.A;
+    for (const [at, d, v] of tune) if (at === st && !(lv === 0 && Math.random() < (calm ? .3 : .45)) && !(lv === 3 && ph === 1)){
+      const f = degHz(M, d); koto(t + jit(), f, v*(lv === 0 ? .5 : .62), .15);
+      if (lv === 3) koto(t + .012, f*2, v*.2, .3);
+      if (v >= 1 && Math.random() < .3) koto(t - .07 > ac.currentTime ? t - .07 : t, degHz(M, d + 1), v*.16, .15);   // a grace note leaning in
+    }
+    if ((lv === 0 || lv === 1) && st === 0 && MUS.bar % 4 === 1) koto(t, degHz(M, 0), .4, -.15);
+  }
+  // the score answering a moment of the duel
+  function sting(kind){
+    if (!ok() || S.music === false || !MUS.bus || !SCORE[MUS.key]) return; const M = SCORE[MUS.key], t = ac.currentTime + .03;
+    MUS.I = Math.min(1, MUS.I + (kind === 'perfect' ? .22 : .16));
+    if (kind === 'perfect'){ musNote('taikoL', t, 1.05, .6, .5); [5, 7, 8, 10].forEach((d, i) => koto(t + .06 + i*.052, degHz(M, d), .26 + i*.05, .1)); }
+    else if (kind === 'chain'){ musNote('taikoL', t, .9, .7, .4); musNote('taikoM', t + .11, 1, .45, .3); musNote('taikoM', t + .2, 1.12, .5, .3); }
+    else if (kind === 'break'){ musNote('taikoL', t, .7, .75, .6); musNote('biwa', t, degHz(M, 1)/98, .5, .5); }
+  }
+  function duck(to, ms){ if (!musDuck) return; const t = ac.currentTime, g = musDuck.gain; g.cancelScheduledValues(t); g.setTargetAtTime(to, t, .012); g.setTargetAtTime(1, t + ms/1000, .22); }
+  /* ---------- every weapon has its own voice ----------
+     r: how its swing is pitched, c: how its steel rings, plus what else is in the hand: the great sword drags a low wave
+     of air, the spear's shaft knocks, the kusarigama's chain runs. panOf() notes who the sound is about. */
+  const WS = { katana:{ r:1, c:1 }, longsword:{ r:.92, c:.92 }, zwei:{ r:.76, c:.76, low:1 }, dual:{ r:1.2, c:1.16 }, rapier:{ r:1.42, c:1.3 }, spear:{ r:.88, c:1.02, wood:1 }, kusari:{ r:1.12, c:1.1, chain:1 } };
+  const wsOf = f => (f && WS[f.wkey]) || WS.katana;
+  const FLOOR = { sakura:'stepSand', kopru:'stepWood', ay:'stepWet', gul:'step' };
+  const floorBank = () => { const b = FLOOR[ARENA.key]; return b && banks[b] ? b : 'step'; };
   // the public voice: the modelled samples when they are ready, the old synth voices until then
   const API = Object.assign({}, L, {
-    init, setVol(v){ if (out) out.gain.value = v; }, ambient, ambTick, thunder, flute, voice,
+    init, setVol(v){ if (out) out.gain.value = v; if (musOut) musOut.gain.value = v*MUS_LEVEL; }, sting:k => sting(k), duck:(a, ms) => { if (ok()) duck(a, ms); }, who:null, _mus:MUS, ambient, ambTick, thunder, flute, voice,
     atkVoice(f, heavy){ if (heavy) voice(f, 'kiai'); else if (Math.random() < .42) voice(f, 'atk', .8); },
     clang(power, pan, chain){ if (!ok()) return;
-      const step = [0, 1, 2, 3, 4, 5, 6, 7][Math.min(Math.max((chain||1) - 1, 0), 7)], rate = Math.pow(2, step/12);
+      const step = [0, 1, 2, 3, 4, 5, 6, 7][Math.min(Math.max((chain||1) - 1, 0), 7)], w = API.who, A = wsOf(w), B = wsOf(w && w.opp), rate = Math.pow(2, step/12)*Math.sqrt(A.c*B.c);
       const ring = power >= 1.3, big = power > 1.1;
       if (!play(ring ? 'clangP' : big ? 'clangH' : 'clang', .62*power, pan, rate*(ring ? .97 : 1), ring ? .5 : .36)) return L.clang(power, pan, chain);
       if (ring) play('clang', .3, pan, rate*1.25, .2);   // a bright layer on top for the perfect moments
+      if (power >= 1) play('punch', (ring ? .5 : .28)*power, pan*.4, ring ? .95 : 1.25, 0);          // the shock through the arms
+      if (A.wood || B.wood) play('wood', .5*power, pan, 1, .2);
+      if (A.chain || B.chain) play('rattle', .22*power, pan, 1.1, .12);
+      if (ring) duck(.35, 260);
     },
     // a black-powder shot: the crack, the boom of the charge and the roll of it off the walls
     gun(pan){ if (!ok()) return; const t = ac.currentTime, d = dest(pan);
       nz(t, .75, .05, 'highpass', 2600, 900, .7, .001, d); nz(t, .9, .22, 'lowpass', 2400, 160, .8, .002, d); tone(95, t, .7, .22, 'sine', 38, .001, d); nz(t + .02, .25, .7, 'lowpass', 900, 120, .6, .03, d); },
     ricochet(pan){ if (!ok()) return; const t = ac.currentTime, d = dest(pan); tone(2900, t, .12, .32, 'sine', 900, .001, d); nz(t, .3, .05, 'highpass', 5200, null, .8, .001, d); },
     reload(pan){ if (!ok()) return; const t = ac.currentTime, d = dest(pan); for (const k of [0, .38, .8]){ nz(t + k, .14, .03, 'highpass', 3800, null, .9, .001, d); tone(1600 - k*300, t + k, .05, .05, 'square', null, .001, d); } },
-    swing(heavy, pan){ if (!ok()) return; if (!play(heavy ? 'swingH' : 'swing', heavy ? .75 : .6, pan, 1, .12, .07)) L.swing(heavy, pan); },
-    hit(heavy, pan){ if (!ok()) return; if (!play(heavy ? 'hitH' : 'hit', heavy ? .85 : .7, pan, 1, .14)) L.hit(heavy, pan); },
+    swing(heavy, pan){ if (!ok()) return; const W = wsOf(API.who); if (!play(heavy ? 'swingH' : 'swing', heavy ? .75 : .6, pan, W.r, .12, .07)) return L.swing(heavy, pan);
+      if (W.low) play('swingH', heavy ? .6 : .4, pan, .5, .1, .05);
+      if (W.chain) play('rattle', heavy ? .34 : .2, pan, 1, .1);
+      play('cloth', heavy ? .2 : .13, pan, 1, .03, .1); },
+    hit(heavy, pan){ if (!ok()) return; if (!play(heavy ? 'hitH' : 'hit', heavy ? .85 : .7, pan, 1, .14)) return L.hit(heavy, pan); play('punch', heavy ? .75 : .34, pan*.4, heavy ? .9 : 1.2, 0); if (heavy) duck(.3, 320); },
     flesh(heavy, pan){ if (!ok()) return; if (!play('flesh', heavy ? .55 : .38, pan, heavy ? .85 : 1, .08)) L.flesh(heavy, pan); },
     stab(pan){ if (!ok()) return; if (!play('stab', .9, pan, 1, .18)) L.stab(pan); },
     clink(pan){ if (!ok()) return; if (!play('clink', .38, pan, 1, .3, .08)) L.clink(pan); },
     draw(pan){ if (!(ac && out && S.vol > 0)) return; if (!play('draw', .55, pan, 1, .4, .03)) L.draw(pan); },
-    thud(power, pan){ if (!ok()) return; if (!play('thud', .6*power, pan, 1, .16)) L.thud(power, pan); },
-    step(vol, pan){ if (!ok()) return; if (!play('step', .26*vol, pan, 1, .05, .1)) L.step(vol, pan); },
+    thud(power, pan){ if (!ok()) return; if (!play('thud', .6*power, pan, 1, .16)) return L.thud(power, pan); const b = floorBank(); if (b !== 'step') play(b, .5*Math.min(1.3, power), pan, .74, .2, .08); },
+    step(vol, pan){ if (!ok()) return; const b = floorBank(); if (!play(b, (b === 'step' ? .26 : b === 'stepSand' ? .3 : .24)*vol, pan, 1, .06, .1)) L.step(vol, pan); },
+    cloth(pan){ if (!ok()) return; if (!play('cloth', .34, pan, 1, .05, .1)) L.cloth(pan); },
+    // steel or wood dragged over the floor as a body is driven back
+    slide(pan, v){ if (!ok()) return; play(floorBank(), .3*v, pan, .62, .08, .12); },
     fall(){ if (!ok()) return; if (!play('thud', .8, 0, .8, .2)) return L.fall(); const t = ac.currentTime; tone(62, t, .35, .9, 'sine', 30, .01, out); },
-    dash(pan){ if (!ok()) return; if (!play('swingH', .32, pan, .7, .05, .05)) return L.dash(pan); L.cloth(pan); },
+    dash(pan){ if (!ok()) return; if (!play('swingH', .32, pan, .7, .05, .05)) return L.dash(pan); API.cloth(pan); },
     flourish(pan){ if (!ok()) return; if (!play('swing', .42, pan, 1.3, .15)) return L.flourish(pan); const t = ac.currentTime; tone(1760, t + .16, .025, .35, 'sine', null, .003, dest(pan)); },
     twirl(pan, v, m){ if (!ok()) return; m = m || 1; if (!play(m > 1.15 ? 'swingH' : 'swing', (.26 + .12*m)*v, pan, 1.5/Math.pow(m, 1.6), .1, .06)) L.twirl(pan, v); },
     grind(on){
@@ -3103,7 +3451,7 @@ const Sfx = (function(){
   });
   return API;
 })();
-function panOf(f){ _v.set(f.pos.x, 1, f.pos.z).project(camera); return clamp(_v.x, -1, 1)*.7; }
+function panOf(f){ Sfx.who = f; _v.set(f.pos.x, 1, f.pos.z).project(camera); return clamp(_v.x, -1, 1)*.7; }
 
 /* ================= fighters ================= */
 function mat(c, o){ return toon(c, Object.assign({ rim:true }, o)); }
@@ -3384,6 +3732,7 @@ function lookPal(base, L){
 const lookKey = (f) => f.wkey + '|' + JSON.stringify(f.lookCfg || null);
 /* ---- the outfit: rigid pieces on the body, built from the resolved look ---- */
 const HEAD_TOP = { none:1.1, shaved:1.1, knot:1.14, hachigane:1.11, kasa:1.26, jingasa:1.16, brim:1.27, hood:1.13, kabuto:1.18, oni:1.2 };
+const NECK_Y = .86;
 function dress(f){
   const v = f.v, L = f.lookCfg || null, R = resolveLook(f.wkey, L), P = lookPal(v.pal, L), g = v.outfit;
   // clear the last outfit, including pieces hung on the arms and legs
@@ -3432,6 +3781,7 @@ function dress(f){
   if (!coat) add(new THREE.BoxGeometry(.16, .1, .07), mk('accent', P.accent), 0, .1, .24);
   // neck, head
   add(new THREE.CylinderGeometry(.065, .075, .12, 8), mk('skin', P.skin), 0, .83, 0);
+  const head0 = g.children.length;   // from here to the cuirass everything belongs to the head
   add(headSphere(.14, 22, 16), mk('skin', P.skin), 0, .96, 0).scale.set(1, 1.05, 1.02);
   // a nose and ears give the head a profile; they hide inside hoods and helmets
   for (const sx of [-1, 1]) add(new THREE.SphereGeometry(.032, 8, 6), mk('skin', P.skin), .139*sx, .955, .005, .006).scale.set(.45, 1, .75);
@@ -3615,6 +3965,11 @@ function dress(f){
     add(new THREE.CylinderGeometry(.15, .17, .19, 16), felt, 0, 1.17, 0, .016);
     add(new THREE.CylinderGeometry(.172, .172, .04, 16), mk('accent', P.accent), 0, 1.1, 0, .006);
   }
+  // the head is its own joint: skull, face, hair and hat hang from the neck and turn together (the cowl stays on the shoulders)
+  { const hg = new THREE.Group(); hg.name = 'head'; hg.position.set(0, NECK_Y, 0);
+    const own = g.children.slice(head0).filter(o => { if (!o.isMesh || H !== 'hood') return true; o.geometry.computeBoundingBox(); return !(o.position.y === 0 && o.geometry.boundingBox.min.y < .7); });
+    for (const o of own){ g.remove(o); o.position.y -= NECK_Y; hg.add(o); }
+    g.add(hg); v.headG = hg; v.hk = v.hk || { p:0, y:0, r:0, vp:0, vy:0, vr:0, gy:0, gp:0 }; }
   // ---- torso armour ----
   if (R.torso === 'do' || R.torso === 'heavy'){
     const heavy = R.torso === 'heavy', lacC = new THREE.Color(P.metal).lerp(new THREE.Color(P.dark), heavy ? .35 : .5).getHex();
@@ -3872,7 +4227,8 @@ function updateScarf(f, dt){
   const v = f.v, s = Math.min(dt/1000, .033), now = performance.now();
   for (const sc of f.tails || []){
     const N = sc.n, SEG = sc.seg;
-    (f.scarfBody || v.body).localToWorld(_anc.copy(sc.anchor));
+    if (!f.scarfBody && v.headG && sc.anchor.y > .88){ _anc.copy(sc.anchor); _anc.y -= NECK_Y; v.headG.localToWorld(_anc); }   // ribbons and hair hang from the head
+    else (f.scarfBody || v.body).localToWorld(_anc.copy(sc.anchor));
     if (!sc.ready){ for (let i=0;i<N;i++){ sc.pts[i].set(_anc.x, _anc.y - i*SEG, _anc.z); sc.prev[i].copy(sc.pts[i]); } sc.ready = true; }
     if (s > 0){
       const gust = (1 + WIND.boost)*(.7 + WIND.gust*(.5 + .5*Math.sin(now*.0021 + sc.anchor.x*9)));
@@ -4058,31 +4414,32 @@ function buildWeapon(v, w){
 /* a finished cut stays in the air for a moment as a dry-brush stroke, then breaks up bristle by bristle */
 const HangShader = {
   vertexShader: 'attribute vec3 tcol; attribute vec2 tuv; varying vec3 vC; varying vec2 vT; void main(){ vC = tcol; vT = tuv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position, 1.0); }',
-  fragmentShader: 'uniform sampler2D uMap; uniform float uCut; varying vec3 vC; varying vec2 vT; float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); } void main(){ float b = texture2D(uMap, vec2(vT.x*2.5, vT.y)).r; float a = b*(1.0 - vT.x*.8)*smoothstep(0.0, .3, vT.y)*1.3; float dis = h(floor(vec2(vT.x*70.0, vT.y*12.0))); a *= step(uCut, dis*.85 + (1.0 - vT.x)*.15); if (a < .14) discard; gl_FragColor = vec4(vC, min(a, 1.0)); }'
+  fragmentShader: 'uniform sampler2D uMap; uniform float uCut; varying vec3 vC; varying vec2 vT; uniform float uLook; vec4 stroke(sampler2D m, vec2 t, vec3 c){ float b = texture2D(m, vec2(t.x*2.5, t.y)).r;      if (uLook < .5) return vec4(c, b*(1.0 - t.x*.8)*smoothstep(0.0, .3, t.y)*1.3);      float life = pow(1.0 - t.x*.8, .85), y = t.y;      float rim = smoothstep(.915, .94, y), lite = smoothstep(.60 + .25*t.x*.8, .88, y)*(1.0 - rim), veil = pow(smoothstep(.12, .95, y), 2.2);      vec3 tint = mix(vec3(1.0, .97, .9), c, .0) , body = mix(c, vec3(.98, .95, .88), .55);      vec3 col = mix(body, tint, lite); col = mix(col, vec3(.13, .08, .07), rim*.85);      float a = max(veil*.62*(.6 + .4*b), max(lite*.95*step(.3, b + lite*.4), rim*.85))*life;      return vec4(col, a); } float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); } void main(){ vec4 sk = stroke(uMap, vT, vC); float a = sk.a; float dis = h(floor(vec2(vT.x*70.0, vT.y*12.0))); a *= step(uCut, dis*.85 + (1.0 - vT.x)*.15); if (a < mix(.14, .02, uLook)) discard; gl_FragColor = vec4(sk.rgb, min(a, 1.0)); }'
 };
+const TR_LOOK = { value:1 };
 function hangStroke(tr){
   const g = new THREE.BufferGeometry();
   for (const k of ['position', 'tcol', 'tuv']) g.setAttribute(k, tr.geo.attributes[k].clone());
   g.setIndex(tr.geo.index.clone()); g.setDrawRange(tr.geo.drawRange.start, tr.geo.drawRange.count);
-  const m = new THREE.ShaderMaterial({ uniforms:{ uMap:{ value:TEX_BRUSH }, uCut:{ value:0 } }, vertexShader:HangShader.vertexShader, fragmentShader:HangShader.fragmentShader, transparent:true, depthWrite:false, side:THREE.DoubleSide });
+  const m = new THREE.ShaderMaterial({ uniforms:{ uMap:{ value:TEX_BRUSH }, uCut:{ value:0 }, uLook:TR_LOOK }, vertexShader:HangShader.vertexShader, fragmentShader:HangShader.fragmentShader, transparent:true, depthWrite:false, side:THREE.DoubleSide });
   const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; scene.add(mesh);
   fxList.push({ obj:mesh, t:0, life:620, dispose:() => g.dispose(), update:(o, u) => { m.uniforms.uCut.value = Math.max(0, (u - .18)/.82); o.position.y = u*.08; } });
 }
 const TrailShader = {
   vertexShader: 'attribute vec3 tcol; attribute vec2 tuv; varying vec3 vC; varying vec2 vT; void main(){ vC = tcol; vT = tuv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position, 1.0); }',
-  fragmentShader: 'uniform sampler2D uMap; varying vec3 vC; varying vec2 vT; void main(){ float b = texture2D(uMap, vec2(vT.x*2.5, vT.y)).r; float a = b*(1.0 - vT.x)*smoothstep(0.0, .3, vT.y)*1.25; if (a < .14) discard; gl_FragColor = vec4(vC, min(a, 1.0)); }'
+  fragmentShader: 'uniform sampler2D uMap; varying vec3 vC; varying vec2 vT; uniform float uLook; vec4 stroke(sampler2D m, vec2 t, vec3 c){ float b = texture2D(m, vec2(t.x*2.5, t.y)).r;      if (uLook < .5) return vec4(c, b*(1.0 - t.x*1.0)*smoothstep(0.0, .3, t.y)*1.3);      float life = pow(1.0 - t.x*1.0, .85), y = t.y;      float rim = smoothstep(.915, .94, y), lite = smoothstep(.60 + .25*t.x*1.0, .88, y)*(1.0 - rim), veil = pow(smoothstep(.12, .95, y), 2.2);      vec3 tint = mix(vec3(1.0, .97, .9), c, .0) , body = mix(c, vec3(.98, .95, .88), .55);      vec3 col = mix(body, tint, lite); col = mix(col, vec3(.13, .08, .07), rim*.85);      float a = max(veil*.62*(.6 + .4*b), max(lite*.95*step(.3, b + lite*.4), rim*.85))*life;      return vec4(col, a); } void main(){ vec4 sk = stroke(uMap, vT, vC); if (sk.a < mix(.14, .02, uLook)) discard; gl_FragColor = vec4(sk.rgb, min(sk.a, 1.0)); }'
 };
 function makeTrail(color){
-  const N = 40, geo = new THREE.BufferGeometry();
+  const N = 72, geo = new THREE.BufferGeometry();
   const pos = new Float32Array(N*2*3), col = new Float32Array(N*2*3), uv = new Float32Array(N*2*2), idx = [];
   for (let i=0;i<N-1;i++){ const a=2*i, b=a+1, c=a+2, d=a+3; idx.push(a,b,c, b,d,c); }
   geo.setIndex(idx);
   geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
   geo.setAttribute('tcol', new THREE.BufferAttribute(col,3));
   geo.setAttribute('tuv', new THREE.BufferAttribute(uv,2));
-  const mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({ uniforms:{ uMap:{ value:TEX_BRUSH } }, vertexShader:TrailShader.vertexShader, fragmentShader:TrailShader.fragmentShader, transparent:true, depthWrite:false, side:THREE.DoubleSide }));
+  const mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({ uniforms:{ uMap:{ value:TEX_BRUSH }, uLook:TR_LOOK }, vertexShader:TrailShader.vertexShader, fragmentShader:TrailShader.fragmentShader, transparent:true, depthWrite:false, side:THREE.DoubleSide }));
   mesh.frustumCulled = false; scene.add(mesh);
-  return { mesh, geo, pos, col, uv, N, pts:[], color:new THREE.Color(color), heat:new THREE.Color(0x33140F), steel:new THREE.Color(0x6E6A62), gold:new THREE.Color(GOLD) };
+  return { mesh, geo, pos, col, uv, N, pts:[], color:new THREE.Color(color), heat:new THREE.Color(0x33140F), hot:new THREE.Color(0xC4402C), pale:new THREE.Color(0xCFC8BC), steel:new THREE.Color(0x6E6A62), gold:new THREE.Color(GOLD) };
 }
 function makeStats(){ return { atk:0, hits:0, riposteHits:0, parryTry:0, parryOk:0, perfect:0, swept:0, bestChain:0, bindWon:0, bindLost:0, perfectDodges:0, combos:0, chambers:0, holds:0, early:0, late:0, angleFail:0, heavyFail:0, whiff:0, feints:0, baits:0, dodges:0, dmgOut:0, dmgIn:0, beenParried:0, timings:[] }; }
 function makeFighter(isPlayer){
@@ -4450,7 +4807,7 @@ function addPosture(f, amt){
     groundShock(f.pos.x, f.pos.z, RED, 3.2, 600); groundShock(f.pos.x, f.pos.z, INK, 1.8, 400);
     dustFx(f.pos.x, f.pos.z, 8, .5); streaks(_v.set(f.pos.x, 1.4, f.pos.z), INK, 30, 6, 2);
     flashLight.position.set(f.pos.x, 1.6, f.pos.z); flashLight.color.setHex(0xFFFFFF); flashLevel = 3;
-    Sfx.gong(panOf(f)); fovKick = Math.max(fovKick, 2.5);
+    Sfx.gong(panOf(f)); Sfx.sting('break'); fovKick = Math.max(fovKick, 2.5);
     if (fight() && !f.isPlayer) kanji('崩', { size:.24, vertical:false, x:.82, y:.42 });
     if (fight()) callout('Guard broken', f.isPlayer ? 'bad' : 'ember', f.isPlayer ? 'the next blow deals x1.8 · you can still parry' : 'strike now · x1.8 damage');
   }
@@ -4545,12 +4902,16 @@ function hit(a, b, over){
   const linkN = atk.combo || 1, lastLink = !atk.ranged && !atk.chain && !atk.art && linkN > 1 && (linkN >= (a.w.comboMax || 3) || atk.heavy);
   if (!atk.ranged && !atk.chain && !atk.art){ const lat = (linkN > 1 ? 2.6 : 1.3)*travel; b.vel.x += rx*lat; b.vel.z += rz*lat; }
   if (lastLink){ b.vel.x += kb.x*5.5; b.vel.z += kb.z*5.5; b.hitKind = 'heavy'; b.pose.lean = Math.max(b.pose.lean, .62); b.pose.drop = Math.max(b.pose.drop, .26);
+    Sfx.sting('chain');
     if (fight() && a.isPlayer) callout('Chain finished', 'ember', `${linkN} links`); }
   camKickX += (kb.x*.5 + rx*travel)*(atk.heavy ? .22 : .12); camKickZ += (kb.z*.5 + rz*travel)*(atk.heavy ? .22 : .12); camKickY += -Math.sin(atk.angle)*(atk.heavy ? .12 : .06);
   if (atk.heavy || atk.riposte) impact(atk.heavy ? 60 : 45);
-  burst(cp, INK, atk.heavy ? 20 : 12, atk.heavy ? 5 : 4);
-  streaks(cp, INK, atk.heavy ? 40 : 22, atk.heavy ? 9 : 7, 1);
-  if (!atk.ranged) slashFx(cp, a.isPlayer ? atk.angle : mirror(atk.angle), b.isPlayer || atk.heavy ? RED : (atk.riposte ? GOLD : INK), atk.heavy);
+  const cutCol = hotLook() ? (S.blood ? 0x8E1710 : 0xF1E4CC) : INK;
+  burst(cp, cutCol, atk.heavy ? 20 : 12, atk.heavy ? 5 : 4);
+  streaks(cp, cutCol, atk.heavy ? 40 : 22, atk.heavy ? 9 : 7, 1);
+  if (!atk.ranged) headSnap(b, rx*travel, kb, atk.heavy || lastLink ? 1.5 : 1);
+  if (lastLink || atk.heavy) airPush(b.pos.x, .8, b.pos.z, 2.6, kb.x*3, .8, kb.z*3, 1);
+  if (!atk.ranged) slashFx(cp, a.isPlayer ? atk.angle : mirror(atk.angle), b.isPlayer || atk.heavy ? RED : (atk.riposte ? GOLD : hotLook() ? 0xFFF4DC : INK), atk.heavy);
   dustFx(b.pos.x, b.pos.z, atk.heavy ? 5 : 3, .3);
   hitstop = atk.ranged ? 45 : atk.heavy ? 125 : 70; shake(atk.ranged ? .08 : atk.heavy ? .4 : .2);
   fovKick = Math.max(fovKick, atk.heavy ? 3 : 1.4);
@@ -4636,6 +4997,7 @@ function parrySuccess(d, a, diff, tolDeg, swept){
   shake(perfect ? .26 : .12 + Math.min(chain, 8)*.012);
   fovKick = Math.min(fovKick, perfect ? -5 : -1.5 - Math.min(chain, 8)*.3);
   Sfx.clang(perfect ? 1.35 : 1, panOf(d), chain);
+  if (perfect) Sfx.sting('perfect');
   if (fight()){
     if (perfect && S.slowmo) slowmo = 420;
     else if (chain >= 4 && S.slowmo) slowmo = 120;
@@ -5153,7 +5515,7 @@ function startFinisher(a, b){
   G.fin = { a, b, type, t:0, beats:{}, dir, start:{ x:a.pos.x, z:a.pos.z }, bpos:{ x:b.pos.x, z:b.pos.z }, slow:false, cut:true, alpha:(a.atk ? a.atk.angle : srand(-.6, .6)) };
   // stand side-on to the camera that was already looking, so the cut does not flip the screen
   const px = -dir.z, pz = dir.x, cx = camera.position.x - (a.pos.x + b.pos.x)/2, cz = camera.position.z - (a.pos.z + b.pos.z)/2;
-  G.fin.side = (cx*px + cz*pz) >= 0 ? 1 : -1;
+  G.fin.side = NET.on ? (SEED & 1 ? 1 : -1) : (cx*px + cz*pz) >= 0 ? 1 : -1;   // online the two cameras differ, so the shared seed decides
   if (type === 'behead') G.fin.alpha = (srnd() < .5 ? 0 : Math.PI) + srand(-.12, .12);
   if (type === 'cleave') G.fin.alpha = Math.PI/2 + srand(-.06, .06);
   hitstop = slowmo = 0; G.chain = 0; chainUI(); G.bind = null; Sfx.grind(false);
@@ -6847,7 +7209,31 @@ const GAIT = {
   spear:    { amp:1.05, cad:.95,  bob:1,   sway:1,   low:.015 },
   kusari:   { amp:.9,   cad:1.15, bob:.75, sway:.8,  low:0 },
 };
+const GAIT_W = f => (f.w ? clamp(f.w.mass, .7, 1.5) : 1);
 const gaitOf = f => GAIT[f.wkey] || GAIT.katana;
+/* ---- the living layer: small motions laid over the pose, none of them known to the simulation ----
+   recoil   the arms take the shock of a clash: the blade jumps back, rings, and a spring brings it home
+   headSnap a blow to the body whips the head; the neck pulls it back
+   lookAt   the head keeps the rival in sight whatever the body is doing, and lags a little behind it */
+function recoil(f, k, sg){ const v = f.v; if (!v.rc) v.rc = { a:0, va:0, z:0, vz:0, ring:0 }; v.rc.va += 13*k*sg; v.rc.vz += 2.6*k; v.rc.ring = Math.max(v.rc.ring, k); v.shud = Math.max(v.shud || 0, .6*k); }
+function headSnap(b, side, kb, k){ const v = b.v, h = v.hk; if (!h) return; const yc = Math.cos(-b.yaw), ys = Math.sin(-b.yaw), lx = side ? clamp(side*yc, -1, 1) : 0; h.vp += 7*k; h.vr += (Math.cos(b.hitAng || 0) >= 0 ? 1 : -1)*6*k; h.vy += (Math.cos(b.hitAng || 0) >= 0 ? -1 : 1)*5*k; v.shud = Math.max(v.shud || 0, k*.9); }
+const _lk = new THREE.Vector3(), _lm = new THREE.Matrix4(), LOOK_ON = new Set(['idle', 'crouch', 'crouchUp', 'windup', 'hold', 'active', 'recovery', 'parry', 'parryRecover', 'deflect', 'feintRecover', 'swap', 'throw', 'stagger', 'land', 'spinRecover', 'spin', 'bind', 'dash', 'slip', 'jump', 'qte', 'art', 'artRecover', 'hitstun', 'broken']);
+function livingHead(f, v, rs, now){
+  const h = v.hk, hg = v.headG; if (!h || !hg || rs <= 0) return;
+  // where the rival's face is, seen from this neck
+  let ty = 0, tp = 0; const o = f.opp, cust = CUST.on && G.phase === 'menu' && f === you;
+  if (cust || (o && LOOK_ON.has(f.state) && !f.cut && !(f.cineBow > .05) && !(v.vicSh > 0))){
+    if (cust) _lk.copy(camera.position); else { _lk.set(o.pos.x, o.state === 'dead' ? .3 : 1.86 - (o.pose.drop || 0) + airY(o), o.pos.z); }
+    v.outfit.worldToLocal(_lk); _lk.y -= .96; const flat = Math.hypot(_lk.x, _lk.z);
+    if (_lk.z < .4*flat || cust){ ty = clamp(Math.atan2(-_lk.x, -_lk.z), -1.05, 1.05); tp = clamp(Math.atan2(_lk.y, flat), -.55, .5); }
+    if (f.state === 'hitstun' || f.state === 'broken' || f.state === 'stagger'){ const q = f.state === 'hitstun' ? smooth(clamp(f.t/Math.max(1, f.dur), 0, 1)) : .55; ty *= q; tp *= q; }
+    if (cust){ ty *= .6; tp *= .5; }
+  }
+  const k = 1 - Math.exp(-rs*(f.state === 'active' ? 22 : 11)); h.gy += (ty - h.gy)*k; h.gp += (tp - h.gp)*k;
+  for (let left = rs; left > 0; left -= .012){ const s = Math.min(.012, left); for (const [x, w] of [['p', 'vp'], ['y', 'vy'], ['r', 'vr']]){ h[w] += (-h[x]*230 - h[w]*17)*s; h[x] = clamp(h[x] + h[w]*s, -.6, .6); } }
+  const br = Math.sin(now*(winded(f) ? .011 : .0021) + (f.isPlayer ? 0 : 2));
+  hg.rotation.set(h.gp + h.p + br*(winded(f) ? .045 : .012), h.gy + h.y, h.r - h.gy*.12, 'YXZ');
+}
 function poseFighter(f, dt, now){
   const v = f.v, P = f.pose, a = f.atk;
   const k = 1 - Math.exp(-dt*.022), kf = 1 - Math.exp(-dt*.06);
@@ -7080,6 +7466,22 @@ function poseFighter(f, dt, now){
   v.spearK = lerp(v.spearK || 0, f.w && f.w.thrust && f.state !== 'parry' && f.state !== 'qte' && f.state !== 'bind' && f.state !== 'art' && f.state !== 'flip' && f.state !== 'roll' && !v.hNoCarry ? 1 : 0, 1 - Math.exp(-(dt || 0)*(v.hNoCarry ? .03 : .02)));
   const spK = v.spearK;
   v.rig.position.set(v.rigBase.x + Math.cos(og)*.26*P.off - .2*shv + fl2 + .06*spK, v.rigBase.y + Math.sin(og)*.22*P.off - .28*shv - Math.cos(thF)*.05*sw - .24*spK, v.rigBase.z - .06*P.off + .16*shv - .32*thrust + Math.sin(thF)*.05*sw + .1*spK);
+  // the living layer on the arms: the shock of a clash, the guard breathing, the blade riding on the step
+  const rt = Math.min(.05, Math.max(0, now - (v.liveT || now))/1000); v.liveT = now;
+  if (!v.rc) v.rc = { a:0, va:0, z:0, vz:0, ring:0 };
+  { const R = v.rc, s0 = dt > 0 ? Math.min(.05, dt/1000) : 0;
+    for (let left = s0; left > 0; left -= .01){ const s = Math.min(.01, left); R.va += (-R.a*420 - R.va*21)*s; R.a = clamp(R.a + R.va*s, -.7, .7); R.vz += (-R.z*380 - R.vz*22)*s; R.z = clamp(R.z + R.vz*s, -.2, .2); }
+    R.ring *= Math.exp(-rt*9); v.shud = (v.shud || 0)*Math.exp(-rt*13); if (v.shud < .01) v.shud = 0;
+    const still = f.state === 'idle' && G.phase !== 'intro' && !(v.vicSh > 0) ? 1 : 0, mv = Math.min(1, Math.hypot(f.vel.x, f.vel.z)/3);
+    v.idK = lerp(v.idK || 0, still*(1 - flA), 1 - Math.exp(-rt*7));
+    const tq = now*.001 + (f.isPlayer ? 0 : 3.1), W = f.w ? f.w.mass : 1, tired = winded(f) ? 2.2 : 1, IQ = v.idK*(reduceMotion ? 0 : 1);
+    // the point of the blade draws a slow, never quite repeating figure; a light blade is restless, a heavy one just breathes
+    const li = clamp(1.7 - W*.75, .45, 1.3);
+    v.liveA = IQ*(.035*li*Math.sin(tq*1.13) + .02*li*Math.sin(tq*2.71 + 1)) + IQ*mv*.03*Math.sin(f.walk);
+    v.liveP = IQ*(.03*li*Math.sin(tq*.83 + .6) + .022*tired*Math.sin(tq*2.1)) + IQ*mv*.045*GAIT_W(f)*Math.sin(f.walk*2 + .6) + R.a + R.ring*.05*Math.sin(now*.31);
+    v.rig.position.y += IQ*(.008*tired*Math.sin(tq*2.1) - .012*mv*Math.abs(Math.sin(f.walk)));
+    v.rig.position.z += R.z; v.rig.position.x += R.ring*.007*Math.sin(now*.27);
+  }
   const twA = canAct(f) ? (f.twAng || 0) : 0, gB = v.gripB.position.x;
   v.weapon.rotation.y = (twirling ? (f.twirlDir || 1)*TAU*easeOut((T - f.twirlT)/320) : 0) + twA;
   v.weapon.position.set(.17 + gB - gB*Math.cos(twA), 0, gB*Math.sin(twA));
@@ -7120,6 +7522,8 @@ function poseFighter(f, dt, now){
     else { const kk = 1 - Math.exp(-d*.045); rp.x += (f.pos.x - rp.x)*kk; rp.z += (f.pos.z - rp.z)*kk; } }
   else { rp.x = f.pos.x; rp.z = f.pos.z; rp.t = 0; }
   v.root.position.set(rp.x, airY(f) + (f.artY || 0), rp.z);
+  // held in the freeze of a hit, the struck body shivers across the line of the blow
+  if (hitstop > 0 && v.shud > .05 && !reduceMotion){ const q = Math.sin(now*.36)*.022*v.shud; v.root.position.x += Math.cos(f.yaw)*q; v.root.position.z -= Math.sin(f.yaw)*q; }
   v.viewYaw = CUST.on && f === you ? CUST.yaw : 0;
   v.root.rotation.y = f.yaw + v.viewYaw;
   // ---- weight: the torso leans with acceleration, so starts, stops and knockback all read as mass moving
@@ -7211,7 +7615,13 @@ function poseFighter(f, dt, now){
     legTuck = sq;
     P.tx = toLx(f.dir.x, f.dir.z)*.3; P.tz = toLz(f.dir.x, f.dir.z)*.3;
   } else {
-    _q1.setFromEuler(_eul.set(P.lean, P.twist, P.bank, 'YXZ'));
+    // follow-through: a loose spring chases the torso, runs past it when it stops, and that overshoot is laid back on top
+    if (!v.fs) v.fs = { l:P.lean, vl:0, t:P.twist, vt:0 };
+    const FS = v.fs; if (direct || G.phase === 'finisher'){ FS.l = P.lean; FS.t = P.twist; FS.vl = FS.vt = 0; }
+    else for (let left = Math.min(.05, dt/1000); left > 0; left -= .01){ const s = Math.min(.01, left); FS.vl += ((P.lean - FS.l)*190 - FS.vl*15)*s; FS.l += FS.vl*s; FS.vt += ((P.twist - FS.t)*170 - FS.vt*14)*s; FS.t += FS.vt*s; }
+    const ovL = f.state === 'active' ? 0 : clamp((FS.l - P.lean)*.45, -.16, .16), ovT = f.state === 'active' ? 0 : clamp((FS.t - P.twist)*.4, -.2, .2);
+    const idq = (v.idK || 0)*(reduceMotion ? 0 : 1), tb = now*.001 + (f.isPlayer ? 0 : 1.9);
+    _q1.setFromEuler(_eul.set(P.lean + ovL + idq*(winded(f) ? -.07 + .03*Math.sin(tb*5) : .008*Math.sin(tb*2.1)), P.twist + ovT + idq*.035*Math.sin(tb*.61), P.bank + idq*.018*Math.sin(tb*.43 + 1), 'YXZ'));
     const tl = Math.hypot(P.tx, P.tz);
     if (tl > 1e-4){ _q2.setFromAxisAngle(_axis.set(P.tz, 0, -P.tx).normalize(), tl); v.body.quaternion.copy(_q2).multiply(_q1); }
     else v.body.quaternion.copy(_q1);
@@ -7305,11 +7715,13 @@ function poseFighter(f, dt, now){
   // feet stay flat on the ground while standing; in the air, tumbling or down they just follow the shin
   {
     const grounded = !f.air && f.state !== 'roll' && f.state !== 'flip' && f.state !== 'dead' && f.state !== 'finVictim' && !(v.body.position.y > 1.08);
-    footIK(f, v, dt, grounded); swayHair(f, v, now);
+    { const b0 = Math.sin(now*(winded(f) ? .011 : .0021) + (f.isPlayer ? 0 : 2)), bk = f.state === 'dead' || f.cut ? 0 : winded(f) ? .022 : .009; v.outfit.scale.set(1 + bk*.5*b0, 1, 1 + bk*b0); }
+    footIK(f, v, dt, grounded); livingHead(f, v, dt > 0 ? rt : 0, now); swayHair(f, v, now);
+    moveFx(f, v, dt, now);
     for (let i=0;i<2;i++){ const ang = P.lean + v.hips[i].rotation.x + v.knees[i].rotation.x; v.feet[i].rotation.x = grounded ? -ang*.9 : -ang*.2 - .1; }
   }
-  v.rig.rotation.z = P.alpha;
-  v.swing.rotation.y = P.phi;
+  v.rig.rotation.z = P.alpha + (v.liveA || 0);
+  v.swing.rotation.y = P.phi + (v.liveP || 0);
   v.bladeMat.emissive.setHex(glow).multiplyScalar(glowAmt);
   v.root.updateMatrixWorld(true);
   // the closing sheath: the last part of the stroke slides the blade home along the scabbard, hilt out at the mouth
@@ -7521,10 +7933,31 @@ function footIK(f, v, dt, grounded){
 }
 // hair locks swing with the wind and trail behind the head's motion
 function swayHair(f, v, now){
-  if (!v.locks || !v.locks.length) return;
-  const g = WIND.gustNow, P = f.pose, mx = -(P.tx || 0)*2.2, mz = -(P.tz || 0)*2.2, t = now*.001;
-  for (const L of v.locks){ const w = L.k*(.06 + .16*g);
-    L.m.rotation.x = L.rx + (Math.sin(t*3.1 + L.ph)*w + mz*L.k*.5); L.m.rotation.z = L.rz + (Math.sin(t*2.3 + L.ph*1.7)*w*.8 + mx*L.k*.5); }
+  if (!v.locks || !v.locks.length || !v.headG) return;
+  // the locks feel the head's own movement through the world: it moves, they stay behind, swing past and settle
+  const s = Math.min(.04, Math.max(0, now - (v.hairT || now))/1000); v.hairT = now;
+  _lk.set(0, .12, 0); v.headG.localToWorld(_lk);
+  if (!v.hairP) v.hairP = _lk.clone();
+  let ax = 0, az = 0; if (s > 0){ ax = clamp((_lk.x - v.hairP.x)/s, -9, 9); az = clamp((_lk.z - v.hairP.z)/s, -9, 9); } v.hairP.copy(_lk);
+  const yy = f.yaw + (v.hk ? v.hk.gy : 0), c = Math.cos(yy), sn = Math.sin(yy), lx = ax*c - az*sn, lz = ax*sn + az*c;
+  const g = WIND.gustNow, t = now*.001, wx = (WIND.x*c - WIND.z*sn)*(.03 + .06*g), wz = (WIND.x*sn + WIND.z*c)*(.03 + .06*g);
+  for (const L of v.locks){ const w = L.k*(.05 + .13*g);
+    const tx = clamp(-lz*.11 + wz, -.8, .8)*L.k*.8 + Math.sin(t*3.1 + L.ph)*w, tz = clamp(lx*.11 - wx, -.8, .8)*L.k*.8 + Math.sin(t*2.3 + L.ph*1.7)*w*.8;
+    if (L.x === undefined){ L.x = L.z = L.vx = L.vz = 0; }
+    for (let left = s; left > 0; left -= .012){ const q = Math.min(.012, left); L.vx += ((tx - L.x)*150 - L.vx*11)*q; L.x += L.vx*q; L.vz += ((tz - L.z)*150 - L.vz*11)*q; L.z += L.vz*q; }
+    L.m.rotation.x = L.rx + clamp(L.x, -.75, .75); L.m.rotation.z = L.rz + clamp(L.z, -.75, .75); }
+}
+/* what a moving body does to the place: air threads and swept petals behind a dash, a furrow and thrown sand under a body
+   that is being driven back, a push of air where a roll or a flip comes down */
+function moveFx(f, v, dt, now){
+  if (dt <= 0 || G.phase === 'menu') return; const sp = Math.hypot(f.vel.x, f.vel.z), st = f.state;
+  const fast = st === 'dash' || st === 'slip' || (st === 'roll' && f.t < ROLL_END) || (st === 'flip' && f.t > FLIP_UP && f.t < FLIP_UP + 160) || (st === 'art' && f.art && f.wkey === 'katana' && f.t > 170 && f.t < 330);
+  if (fast && now - (v.mfT || 0) > 26){ v.mfT = now; const d = st === 'art' ? f.art.dir : f.dir || { x:0, z:0 }; if (hotLook() && !reduceMotion && st !== 'roll') windThreads(f, d.x, d.z, 2, 7); airPush(f.pos.x, .5, f.pos.z, 1.5, d.x*2.1, .75, d.z*2.1, .9); }
+  const driven = (st === 'hitstun' || st === 'stagger' || st === 'broken') && sp > 2.6;
+  if (driven && now - (v.mfT || 0) > 40){ v.mfT = now; const dx = f.vel.x/sp, dz = f.vel.z/sp; spray(f.pos.x, f.pos.z, 4, dx, dz, 1.6); dustFx(f.pos.x, f.pos.z, 1, .12, dx, dz, .7); airPush(f.pos.x, .1, f.pos.z, 1, dx*1.2, .8, dz*1.2, .6);
+    if (v.sldSid !== f.sid){ v.sldSid = f.sid; Sfx.slide(panOf(f), Math.min(1.4, sp/5)); }
+    if (sp > 3.6 && ARENA.key !== 'ay') scuffFx(f.pos.x, f.pos.z, dx, dz, .5); }
+  if (v.mfSt !== st){ if ((v.mfSt === 'roll' || v.mfSt === 'flip' || v.mfSt === 'jump') && st !== 'hitstun') airPush(f.pos.x, .1, f.pos.z, 2, 0, 1.2, 0, 2.2); v.mfSt = st; }
 }
 function placeLimb(mesh, from, to){
   _d.subVectors(to, from); const L = _d.length();
@@ -7546,12 +7979,12 @@ function updateTrail(f){
   if (emit){
     // fill in the arc between last frame and this one so a 100 ms swing still draws a smooth crescent
     if (f.prevAlpha !== null && !twirl && !spinning){
-      const A = f.pose.alpha, Ph = f.pose.phi, SUB = 4, dPh = wrap(Ph - f.prevPhi);
+      const A = f.pose.alpha, Ph = f.pose.phi, dPh = wrap(Ph - f.prevPhi), SUB = Math.round(clamp(Math.abs(dPh)/.11, 4, 14));
       for (let j=1;j<SUB;j++){
         v.rig.rotation.z = lerpAng(f.prevAlpha, A, j/SUB); v.swing.rotation.y = f.prevPhi + dPh*j/SUB;
         v.rig.updateMatrixWorld(true); sample();
       }
-      v.rig.rotation.z = A; v.swing.rotation.y = Ph; v.rig.updateMatrixWorld(true);
+      v.rig.rotation.z = A + (v.liveA || 0); v.swing.rotation.y = Ph + (v.liveP || 0); v.rig.updateMatrixWorld(true);
     } else if (v.rigHold){ v.rig.rotation.z = f.pose.alpha; v.swing.rotation.y = f.pose.phi; v.rig.updateMatrixWorld(true); }
     sample();
     if (v.rigHold){ v.rig.rotation.z = v.rigHold[0]; v.swing.rotation.y = v.rigHold[1]; v.rig.updateMatrixWorld(true); }
@@ -7564,9 +7997,13 @@ function updateTrail(f){
     else for (let j=0;j<4 && tr.pts.length;j++) tr.pts.pop();
     tr.cut = false;
   }
+  // the edge drags the air: petals and ash in its way are swept along the cut
+  if (f.state === 'active' && tr.pts.length > 4){ const n0 = performance.now(); if (n0 - (v.airT || 0) > 34){ v.airT = n0; const p0 = tr.pts[0].t, p1 = tr.pts[4].t, kx = p0.x - p1.x, ky = p0.y - p1.y, kz = p0.z - p1.z, L = Math.hypot(kx, ky, kz);
+    if (L > .12){ const q = (f.atk && f.atk.heavy ? 4.2 : 2.8)/L; airPush(p0.x, p0.y, p0.z, f.atk && f.atk.heavy ? 1.9 : 1.45, kx*q, ky*q*.6 + .3, kz*q, .4); } } }
   const n = tr.pts.length;
   if (n < 2){ tr.geo.setDrawRange(0, 0); return; }
-  const col = (f.state === 'parry' || f.state === 'parryRecover' || twirl || f.state === 'spin' || v.hTrail || v.ripK) ? tr.steel : (f.atk && f.atk.riposte ? tr.gold : (f.atk && f.atk.heavy ? tr.heat : tr.color));
+  TR_LOOK.value = hotLook() ? 1 : 0;
+  const col = (f.state === 'parry' || f.state === 'parryRecover' || twirl || f.state === 'spin' || v.hTrail || v.ripK) ? tr.steel : (f.atk && f.atk.riposte ? tr.gold : (f.atk && f.atk.heavy ? (hotLook() ? tr.hot : tr.heat) : hotLook() ? tr.pale : tr.color));
   for (let i=0;i<n;i++){
     const p = tr.pts[i], u = i/(n - 1);
     // brush pressure: the root of the stroke creeps toward the tip at the tail (it thins to a point) and a touch at the head
@@ -8569,14 +9006,15 @@ $('#t-ind').addEventListener('change', e => { S.indicator = e.target.checked; sa
 $('#t-slow').addEventListener('change', e => { S.slowmo = e.target.checked; save(); });
 $('#t-blood').addEventListener('change', e => { S.blood = e.target.checked; save(); if (!S.blood) clearDecals(); });
 $('#t-voice').addEventListener('change', e => { S.voices = e.target.checked; save(); });
+$('#t-music').addEventListener('change', e => { S.music = e.target.checked; save(); Sfx.init(); });
 $('#t-style').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; setStyle(b.dataset.s); syncTune(); });
 $('#t-gfx').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.gfx = b.dataset.g; save();
   Object.assign(PERF, { k:1, drop:0, msaaOff:false, slowT:0, okT:0, failK:9, failAt:-1e9 }); applyGfx(); syncTune(); });
-$('#t-reset').addEventListener('click', () => { for (const k of ['window','tol','sweep','whiff','speed','sens','vol','diff','indicator','slowmo','blood','voices']) S[k] = DEFAULTS[k]; save(); syncTune(); Sfx.setVol(S.vol); if (S.style !== DEFAULTS.style) setStyle(DEFAULTS.style); syncTune(); });
+$('#t-reset').addEventListener('click', () => { for (const k of ['window','tol','sweep','whiff','speed','sens','vol','diff','indicator','slowmo','blood','voices','music']) S[k] = DEFAULTS[k]; save(); syncTune(); Sfx.setVol(S.vol); if (S.style !== DEFAULTS.style) setStyle(DEFAULTS.style); syncTune(); });
 function syncTune(){
   for (const [key, fmt] of RANGES){ $('#t-' + key).value = S[key]; $('#o-' + key).textContent = fmt(S[key]); }
   document.querySelectorAll('#t-diff button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.d === S.diff)));
-  $('#t-ind').checked = S.indicator; $('#t-slow').checked = S.slowmo; $('#t-blood').checked = S.blood; $('#t-voice').checked = S.voices !== false;
+  $('#t-ind').checked = S.indicator; $('#t-slow').checked = S.slowmo; $('#t-blood').checked = S.blood; $('#t-voice').checked = S.voices !== false; $('#t-music').checked = S.music !== false;
   document.querySelectorAll('#t-style button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.s === S.style)));
   document.querySelectorAll('#t-gfx button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.g === S.gfx)));
 }
@@ -8965,13 +9403,16 @@ function frame(now){
     a.v.base.getWorldPosition(_a); a.v.tip.getWorldPosition(_b); const pa = _a.clone().lerp(_b, .72);
     d.v.base.getWorldPosition(_a); d.v.tip.getWorldPosition(_b); const pd = _a.clone().lerp(_b, .45);
     const cpos = pa.add(pd).multiplyScalar(.5);
-    clashFx(cpos, perfect, pendingClash_chain);
+    // the way the attacker's edge was going, in the world: the sparks follow it
+    const cs = Math.cos(a.pose.alpha), sn = Math.sin(a.pose.alpha); _d.set(-cs*Math.cos(a.yaw), -sn, cs*Math.sin(a.yaw)).normalize();
+    clashFx(cpos, perfect, pendingClash_chain, _d.clone());
+    for (const [q, k, sg] of [[a, perfect ? 1.25 : .75, 1], [d, perfect ? .6 : .85, -1]]) recoil(q, k, sg);
     if (perfect){ groundShock((a.pos.x + d.pos.x)/2, (a.pos.z + d.pos.z)/2, GOLD, 3.4, 520); if (G.phase !== 'menu' && (a.isPlayer || d.isPlayer)) screenFlash(cpos); }
   }
   updateFx(rdt);
   flashLevel *= Math.exp(-rdt*.011); flashLight.intensity = flashLevel;
   updateArena(G.paused ? 0 : rdt, now);
-  updateSparks(vdt/1000); updateStreaks(vdt/1000); updateBlood(vdt/1000); updateSpreads(vdt);
+  updateSparks(vdt/1000); updateStreaks(vdt/1000); updateSlivers(vdt/1000); updateBlood(vdt/1000); updateSpreads(vdt);
   updatePetals(rdt/1000*(slowmo > 0 ? .3 : 1)*(hitstop > 0 ? 0 : 1), now);
   if (G.bind && vdt > 0){
     // blades grinding: continuous sparks where they cross
@@ -8982,8 +9423,8 @@ function frame(now){
       p1.v.base.getWorldPosition(_a); p1.v.tip.getWorldPosition(_b); const q1 = _a.clone().lerp(_b, .6);
       p2.v.base.getWorldPosition(_a); p2.v.tip.getWorldPosition(_b); const q2 = _a.clone().lerp(_b, .6);
       const cp = q1.add(q2).multiplyScalar(.5);
-      streaks(cp, INK, 5, 5, 1); burst(cp, INK, 3, 2.5);
-      flashLight.position.copy(cp); flashLight.color.setHex(0xFFFFFF); flashLevel = Math.max(flashLevel, 1.2 + Math.random());
+      if (hotLook()){ hotSparks(cp, 5, 5, null); flashLight.position.copy(cp); flashLight.color.setHex(0xFFB060); flashLevel = Math.max(flashLevel, .35 + Math.random()*.4); }
+      else { streaks(cp, INK, 5, 5, 1); burst(cp, INK, 3, 2.5); flashLight.position.copy(cp); flashLight.color.setHex(0xFFFFFF); flashLevel = Math.max(flashLevel, 1.2 + Math.random()); }
     }
   }
   updateCamera(rdt, now);
